@@ -274,3 +274,28 @@ def test_real_cached_checkpoint_loaders_and_yaml_configs() -> None:
             )
             n_t = load_pure_ssl_vit_weights(m_vit.encoder, p)
             assert n_t >= 148
+
+
+def test_recording_source_shortcut_audit_separates_home_and_other() -> None:
+    """`/normal/` home abnormals and `/abnormal/`-only abnormals land in separate strata."""
+    from heartsounds.eval.shortcut_audit import compute_shortcut_audit
+
+    df = pd.DataFrame(
+        [
+            {"recording_id": "n1", "y_true": 0, "y_prob": 0.05},
+            {"recording_id": "n2", "y_true": 0, "y_prob": 0.15},
+            {"recording_id": "n3", "y_true": 0, "y_prob": 0.25},
+            {"recording_id": "h1", "y_true": 1, "y_prob": 0.10},  # missed home abnormal
+            {"recording_id": "c1", "y_true": 1, "y_prob": 0.95},  # detected abnormal/ abnormal
+        ]
+    )
+    df["split"] = "fold_0"
+    df["patient_group"] = df["recording_id"]
+    home_by_id = {"n1": True, "n2": True, "n3": True, "h1": True, "c1": False}
+    aud = compute_shortcut_audit(df, df, home_by_id, n_boot=20)
+    assert aud["n_oof_home_abn"] == 1
+    assert aud["n_oof_other_abn"] == 1
+    assert aud["oof_other_abn_roc_auc"] == 1.0
+    assert abs(aud["oof_home_abn_roc_auc"] - (1.0 / 3.0)) < 1e-4
+    assert aud["shortcut_review_flag"] is True
+    assert aud["shortcut_safe"] is False
