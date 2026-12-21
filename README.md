@@ -17,7 +17,8 @@ All curated datasets, split manifests, extracted DSP features, and model predict
 
 ## Results & Outputs Documentation
 
-- **[`results/README.md`](./results/README.md)** — Canonical experiment index across `v0`, `v1`, and `transfer_v2` (current best published system: `v1_best_2d_plus_1d_logit_blend`, `0.9773` OOF ROC-AUC / `0.8467` OOF PR-AUC; `0.9664` Test ROC-AUC / `0.8115` Test PR-AUC; `97.8%` definitive sensitivity / `97.3%` specificity at `12.4%` Yellow triage rate).
+- **[`results/README.md`](./results/README.md)** — Canonical experiment index across `v0`, `v1`, and `transfer_v2` (current best published system: `v2_multifamily_logit_blend`, `0.9801` OOF ROC-AUC / `0.8932` OOF PR-AUC, clearly better than the original `v1_best_2d_plus_1d_logit_blend` at `0.9773 / 0.8467`; `0.9704` Test ROC-AUC / `0.8696` Test PR-AUC; `93.8%` definitive sensitivity / `97.5%` specificity at `9.3%` Yellow triage rate).
+  - [`results/v2_20261221_transfer.md`](./results/v2_20261221_transfer.md) — `transfer_v2` P1–P6 transfer-learning suite; original (`v1`) vs. best system side by side.
   - [`results/v1_20261123_2dfix.md`](./results/v1_20261123_2dfix.md) — `v1` 2D/1D fixes, ImageNet/AudioSet vs. Doppler SSL warm-start ablation, and recording-source shortcut audit.
   - [`results/v0_20261122_nowarmstart.md`](./results/v0_20261122_nowarmstart.md) — Initial `v0` baseline (DSP/GBDT vs. 1D/2D neural MIL).
 - **[`docs/model_selection.md`](./docs/model_selection.md)** — Canonical model-selection policy: pooled OOF composite ranking, home-folder shortcut audit (human-review warning), paired-bootstrap ensemble inclusion, and Test-as-audit-only rules, with rationale and rejected alternatives.
