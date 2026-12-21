@@ -4,7 +4,7 @@
 **Implemented in:** [`scripts/evaluate_all.py`](../scripts/evaluate_all.py), [`src/heartsounds/eval/metrics.py`](../src/heartsounds/eval/metrics.py), [`src/heartsounds/eval/shortcut_audit.py`](../src/heartsounds/eval/shortcut_audit.py)  
 **Output fields:** see [`docs/outputs_schema.md`](./outputs_schema.md) §3
 
-This document is the canonical answer to *"how do we pick models, and how do we know a result is real?"* `AGENTS.md` / `CLAUDE.md` carry a five-line summary that points here. If you change a rule, change it here, in the code, and in the summary together, and bump the policy version.
+This document is the canonical answer to *"how do we pick models, and how do we know a result is real?"* `AGENTS.md` / `CLAUDE.md` carry a short summary that points here. If you change a rule, change it here, in the code, and in the summary together, and bump the policy version.
 
 ---
 
@@ -14,9 +14,10 @@ This document is the canonical answer to *"how do we pick models, and how do we 
 | :-: | :--- | :--- |
 | 1 | **Rank standalone models by pooled OOF composite** = `0.5 × OOF ROC-AUC + 0.5 × OOF PR-AUC`, computed over all 5 folds pooled into one score vector. Report Brier, log-loss, per-fold mean ± std, and `pooled_minus_mean_fold_roc` as diagnostics. | `model_selection_leaderboard` |
 | 2 | **The home-folder shortcut audit is a human-review warning.** A model is flagged when its **pair-weighted within-fold gap** or its **dominant-home-fold gap** exceeds `0.10`. Flagged models are excluded from ensemble pools and champion selection *by default*; `--include-shortcut-flagged` overrides after a human review. Always show the CI and home-group concentration next to the flag. | `recording_source_shortcut_audit`, `excluded_from_selection` |
-| 3 | **Add a model to an ensemble only for a real OOF marginal lift.** The paired patient-cluster bootstrap 95% CI of the nested-OOF **Δ composite** vs. its best member and vs. every nested sub-ensemble must exclude 0, **and** the write-up must state how many candidate ensembles were screened. A lower bound just above 0 is "modest", not decisive. **Enforced automatically:** an ensemble can be champion only if it clearly beats its best member *and every* smaller ensemble it contains; `--allow-unproven-ensembles` overrides. | `ensemble_marginal_lift`, `excluded_from_selection` |
-| 4 | **Test is audit-only.** Never sort, select, tune thresholds, or pick ensemble weights on Test. Report Test with patient-cluster bootstrap 95% CIs and a paired Δ vs. the prior canonical champion. | `test_*_audit_only`, `champion_vs_reference` |
-| 5 | **Banned:** ranking by mean per-fold AUC; `1 / count(patient_group)` sample weighting; "domain-balanced" ROC; `primary_raw_gcs_uri` as provenance; calibrating or z-scoring a validation fold with its own statistics. | — |
+| 3 | **Every suite reports two systems: the *original* and the *best*.** The **original** is the prior canonical champion (`--reference-model`, default `v1_best_2d_plus_1d_logit_blend`). The **best** is the highest-OOF-composite model that is **clearly better** than the original. "Clearly better" means the paired patient-cluster bootstrap 95% CI of the OOF-composite gain lies entirely above 0. An ensemble must also clearly beat its own best single member. If nothing clears the bar, the original stays champion. Enforced automatically (`champion_model_by_oof` = best); `--allow-unproven-gains` overrides after a human review. | `reported_systems`, `champion_vs_reference`, `excluded_from_selection` |
+| 4 | **Report, don't gate, the step-by-step ensemble lift.** For each ensemble, report the gain over every smaller ensemble it contains, and say in the write-up which added models are *individually* unproven, along with how many candidate ensembles were screened. | `ensemble_marginal_lift` |
+| 5 | **Test is audit-only.** Never sort, select, tune thresholds, or pick ensemble weights on Test. Report Test with patient-cluster bootstrap 95% CIs and a paired Δ between the best and the original. | `test_*_audit_only`, `champion_vs_reference.test_audit_only` |
+| 6 | **Banned:** ranking by mean per-fold AUC; `1 / count(patient_group)` sample weighting; "domain-balanced" ROC; `primary_raw_gcs_uri` as provenance; calibrating or z-scoring a validation fold with its own statistics; requiring every single ensemble step to be individually significant. | — |
 
 All thresholds, triage cutoffs and ensemble weights still come only from OOF (see `AGENTS.md` checklist step 1).
 
@@ -76,31 +77,47 @@ M2D and Dasheng look bad on the pooled gap only because of cross-fold drift (Rul
 
 **Reviewing a flag.** Look at `per_fold`, `top_home_patient_group` / `top_home_group_share`, and the CI. Ask whether the gap is driven by the single tachycardia subject (a real clinical blind spot for that model: missing sustained tachycardia) or by something new.
 
-### Rule 3: ensemble inclusion needs a paired OOF lift
+### Rule 3: report the original and the best
 
-Ensemble OOF predictions come from `fit_nested_simplex_logit_blend` / `fit_nested_stacker` ([`ensemble.py`](../src/heartsounds/eval/ensemble.py)), where weights are fit on the other 4 folds, so ensemble OOF is honest. `ensemble_marginal_lift` compares each ensemble against (a) its best single member and (b) every nested sub-ensemble (smaller ensemble built from a subset of its members), using `paired_cluster_bootstrap_delta`: both models are scored on the *same* resampled patient groups, so shared variance cancels.
+Ensemble OOF predictions come from `fit_nested_simplex_logit_blend` / `fit_nested_stacker` ([`ensemble.py`](../src/heartsounds/eval/ensemble.py)), where weights are fit on the other 4 folds, so ensemble OOF is honest. All comparisons use `paired_cluster_bootstrap_delta`: both systems are scored on the *same* resampled patient groups, so shared variance cancels.
 
-Worked example (transfer_v2, policy `2026-12-21` run, `n_ensemble_candidates_screened = 5`):
+**Why two systems.** A new system is only worth adopting if it is clearly better than what we already have. So the decision question is always "does it beat the original?", not "is it the top of the leaderboard?". The write-up describes both: the original (what we'd keep if v2 had not happened) and the best (the strongest system that has *earned* replacing it). Readers can then weigh the gain against the extra complexity.
 
-| Ensemble | Baseline | Δ OOF ROC [95% CI] | Δ OOF PR [95% CI] | Δ OOF composite [95% CI] | Rule 3 |
-| :--- | :--- | :-: | :-: | :-: | :-: |
-| `v2_best_2d_plus_1d_logit_blend` (p2 2D + p2 1D) | best member `p2_2d_convnext_fetal_qual` | +0.0057 [+0.0011, +0.0119] | +0.0386 [+0.0192, +0.0727] | +0.0222 [+0.0111, +0.0413] | pass |
-| `v2_3family_2d_1d_vit_blend` (+ EAT) | `v2_best_2d_plus_1d_logit_blend` | +0.0023 [+0.0006, +0.0049] | +0.0099 [−0.0014, +0.0264] | +0.0061 [−0.0001, +0.0154] | borderline fail |
-| `v2_multifamily_logit_blend` (+ EAT + MERT) | `v2_3family_2d_1d_vit_blend` | +0.0004 [−0.0012, +0.0021] | +0.0041 [−0.0034, +0.0146] | +0.0023 [−0.0016, +0.0078] | fail |
+**Worked example** (transfer_v2, policy `2026-12-21`; original = `v1_best_2d_plus_1d_logit_blend`, OOF composite `0.9120`):
 
-So the OOF-composite leader (`v2_multifamily_logit_blend`) adds MERT without a demonstrable lift, and EAT's contribution is borderline (it clears on ROC-AUC alone, not on the composite). Under the enforced rule the champion is therefore the simplest ensemble that clearly earns its complexity, `v2_best_2d_plus_1d_logit_blend`, and the larger blends appear in `excluded_from_selection` with the failing comparison.
+| Candidate | Models | OOF composite | Δ vs. original [95% CI] | Clearly better? |
+| :--- | :-: | :-: | :-: | :-: |
+| `v2_best_2d_plus_1d_logit_blend` (p2 2D + p2 1D) | 2 | 0.9282 | +0.0163 [−0.0057, +0.0428] | no |
+| `v2_3family_2d_1d_vit_blend` (+ EAT) | 3 | 0.9344 | +0.0224 [+0.0043, +0.0464] | yes |
+| `v2_top_transfer_logit_blend` | 6 | 0.9333 | +0.0213 [+0.0030, +0.0462] | yes |
+| `v2_multifamily_stacker` (+ EAT + MERT) | 4 | 0.9365 | +0.0245 [+0.0055, +0.0497] | yes |
+| **`v2_multifamily_logit_blend`** (+ EAT + MERT) | 4 | **0.9366** | **+0.0246 [+0.0065, +0.0493]** | **yes → best** |
 
-**Borderline cases.** The bootstrap uses a fixed seed (`42`), so results are reproducible, but a lower bound within ~0.001 of zero (EAT: `−0.0001`) can flip with a different seed or resample count. When an exclusion is that close, say so in the write-up; if a reviewer decides the extra model is worth it, rerun with `--allow-unproven-ensembles` and record why.
+So the **best** system is `v2_multifamily_logit_blend`. The simplest new system that is also clearly better than the original is the 3-model `v2_3family_2d_1d_vit_blend`. The two-model v2 blend is *not* clearly better than the original, so there is no reason to prefer it over v1.
 
-### Rule 4: Test is audit-only
+### Rule 4: step-by-step lift is reported, not gated
+
+`ensemble_marginal_lift` also compares each ensemble with every smaller ensemble it contains:
+
+| Step | Δ OOF composite [95% CI] |
+| :--- | :-: |
+| 2D + 1D → + EAT | +0.0061 [−0.0001, +0.0154] |
+| + EAT → + EAT + MERT | +0.0023 [−0.0016, +0.0078] |
+| 2D + 1D → + EAT + MERT (both at once) | +0.0084 [+0.0005, +0.0214] |
+
+Neither EAT nor MERT is individually proven, but together they are. That is why this is a diagnostic and not a gate. A rule requiring *each* step to be significant (briefly enforced on 2026-12-21) chose the two-model v2 blend, which cannot be shown to beat the original. Small, real contributions are often too small to prove one at a time. The write-up must still say plainly which members are individually unproven and how many candidates were screened (`n_ensemble_candidates_screened`).
+
+**Borderline cases.** The bootstrap uses a fixed seed (`42`), so results are reproducible. Still, a lower bound within ~0.001 of zero can flip with a different seed or resample count (EAT's step passed in 1 of 10 seeds). When a decision is that close, say so in the write-up.
+
+### Rule 5: Test is audit-only
 
 - It is small and clustered: 27 positive groups, half the positives from one subject, ~2–3 point cluster-bootstrap CIs on ROC-AUC.
 - Its composition differs from OOF: 100% of Test negatives come from `/normal/`, and half of Test positives are home-folder recordings.
 - Historical Test-vs-OOF reversals (v1 ImageNet `0.890` OOF → `0.972` Test; AudioSet `0.900` → `0.975`) show that Test rewards models OOF correctly penalised.
 
-So Test numbers are reported with CIs and a paired Δ vs. the prior canonical champion (`--reference-model`, default `v1_best_2d_plus_1d_logit_blend`), never used for ordering.
+So Test numbers are reported with CIs and a paired Δ between the best and the original, never used for ordering.
 
-### Rule 5: rejected alternatives (and why)
+### Rule 6: rejected alternatives (and why)
 
 | Proposal | Why it is banned |
 | :--- | :--- |
@@ -110,13 +127,14 @@ So Test numbers are reported with CIs and a paired Δ vs. the prior canonical ch
 | `primary_raw_gcs_uri` for provenance | Alphabetical artifact (see Rule 2). |
 | Platt / temperature / z-score using a validation fold's own labels or statistics | Transductive leakage; impossible at deployment, where one clip arrives at a time. Calibration may only be fit inside the 4 training folds. |
 | Gate on "bootstrap CI lower bound of gap > 0.055" | Never fires, even for known-bad models (Rule 2). |
+| Require every ensemble step to be individually significant | Rejects jointly real gains made of individually small parts (Rule 4) and, on transfer_v2, picked a system that cannot be shown to beat the original. |
 
 ---
 
 ## Reading the report quickly
 
-1. `champion_model_by_oof` and `excluded_from_selection`: who won, and who was barred.
-2. `model_selection_leaderboard`: already sorted by OOF composite. Check `fold_stability.pooled_minus_mean_fold_roc` for drift and `shortcut_review_flag` for review items. Test columns are suffixed `_audit_only`.
-3. `ensemble_marginal_lift`: `passes_marginal_lift_rule` and `lift_rule_failures` per ensemble; how many were screened? Any near-zero lower bound deserves a sentence in the write-up.
-4. `champion_vs_reference`: paired Δ vs. the prior canonical system (OOF for the decision, Test for audit).
+1. `reported_systems` (`original`, `best`), `champion_model_by_oof` (= best), and `excluded_from_selection` (who was barred, and why).
+2. `champion_vs_reference`: paired Δ best vs. original. OOF decides; Test is audit-only.
+3. `model_selection_leaderboard`: already sorted by OOF composite; `vs_original` per row. Check `fold_stability.pooled_minus_mean_fold_roc` for drift and `shortcut_review_flag` for review items. Test columns are suffixed `_audit_only`.
+4. `ensemble_marginal_lift`: `clearly_beats_best_member` (gate) and `vs_nested_sub_ensembles` / `nested_steps_all_clear` (diagnostic), plus the number screened.
 5. `recording_source_shortcut_audit.<model>`: per-fold gaps, concentration, CI.

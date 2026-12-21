@@ -183,11 +183,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Prior canonical champion for the paired champion-vs-reference comparison.",
     )
     parser.add_argument(
-        "--allow-unproven-ensembles",
+        "--allow-unproven-gains",
         action="store_true",
         help=(
-            "Let ensembles that fail the marginal-lift rule (OOF composite delta CI vs. best "
-            "member and every nested sub-ensemble must exclude 0) become champion."
+            "Skip the 'clearly better' gates (ensemble vs. best member, and vs. the original "
+            "--reference-model). Use only after a human review (docs/model_selection.md)."
         ),
     )
     args = parser.parse_args(argv)
@@ -224,8 +224,9 @@ def main(argv: list[str] | None = None) -> int:
         return not shortcut_reports.get(k, {}).get("shortcut_review_flag", False)
 
     ensembles = {}
-    quar_blend = None
-    quar_neural_blend = None
+    quar_blend = None  # v0 fusion_3family_logit_blend quarantine predictions
+    # Each in-run ensemble's own quarantine predictions (never shared across ensembles).
+    ens_quar: dict[str, pd.DataFrame | None] = {}
     primary_keys: list[str] = []
 
     if args.suite == "transfer_v2":
@@ -261,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
                 quarantine_tables=quar_all,
             )
             ensembles[b2.name] = b2
-            quar_neural_blend = q2
+            ens_quar[b2.name] = q2
 
         if best_2d and best_1d and best_p4:
             b3, q3 = fit_nested_simplex_logit_blend(
@@ -271,8 +272,7 @@ def main(argv: list[str] | None = None) -> int:
                 quarantine_tables=quar_all,
             )
             ensembles[b3.name] = b3
-            if q3 is not None:
-                quar_neural_blend = q3
+            ens_quar[b3.name] = q3
 
         if len(primary_keys) >= 3:
             b_multi, q_multi = fit_nested_simplex_logit_blend(
@@ -288,8 +288,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             ensembles[b_multi.name] = b_multi
             ensembles[s_multi.name] = s_multi
-            if q_multi is not None:
-                quar_neural_blend = q_multi
+            ens_quar[b_multi.name] = q_multi
 
         # Also fit top-6 OOF shortcut-safe transfer models blend
         top_safe = sorted(
@@ -305,8 +304,7 @@ def main(argv: list[str] | None = None) -> int:
                 quarantine_tables=quar_all,
             )
             ensembles[b_top.name] = b_top
-            if q_top is not None:
-                quar_blend = q_top
+            ens_quar[b_top.name] = q_top
     elif args.suite == "v1":
         v1_2d_keys = [k for k in oof_all if k.startswith("v1_2d_") and _selectable(k)]
         v1_1d_keys = [k for k in oof_all if k.startswith("v1_1d_") and _selectable(k)]
@@ -314,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         best_2d = max(v1_2d_keys, key=lambda k: oof_composite(oof_all[k])) if v1_2d_keys else None
         best_1d = max(v1_1d_keys, key=lambda k: oof_composite(oof_all[k])) if v1_1d_keys else None
         if best_2d and best_1d:
-            n_blend, quar_neural_blend = fit_nested_simplex_logit_blend(
+            n_blend, n_quar = fit_nested_simplex_logit_blend(
                 {best_2d: oof_all[best_2d], best_1d: oof_all[best_1d]},
                 {best_2d: tst_all[best_2d], best_1d: tst_all[best_1d]},
                 ensemble_name="v1_best_2d_plus_1d_logit_blend",
@@ -326,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
                 ensemble_name="v1_best_2d_plus_1d_stacker",
             )
             ensembles[n_blend.name] = n_blend
+            ens_quar[n_blend.name] = n_quar
             ensembles[n_stack.name] = n_stack
     else:
         primary_keys = [
@@ -350,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
             if k in oof_all
         ]
         if len(neural_keys) >= 2:
-            n_blend, quar_neural_blend = fit_nested_simplex_logit_blend(
+            n_blend, n_quar = fit_nested_simplex_logit_blend(
                 {k: oof_all[k] for k in neural_keys},
                 {k: tst_all[k] for k in neural_keys},
                 ensemble_name="neural_2family_logit_blend",
@@ -362,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
                 ensemble_name="neural_2family_stacker",
             )
             ensembles[n_blend.name] = n_blend
+            ens_quar[n_blend.name] = n_quar
             ensembles[n_stack.name] = n_stack
 
     for ens_name, ens_out in ensembles.items():
@@ -403,16 +403,12 @@ def main(argv: list[str] | None = None) -> int:
         q_oof = odf["recording_id"].map(quality_by_id).to_numpy(dtype=float)
         q_tst = tdf["recording_id"].map(quality_by_id).to_numpy(dtype=float)
 
-        if m_name in (
-            "neural_2family_logit_blend",
-            "v1_best_2d_plus_1d_logit_blend",
-            "v2_best_2d_plus_1d_logit_blend",
-            "v2_multifamily_logit_blend",
-        ) and quar_neural_blend is not None:
-            q_df = quar_neural_blend
-        elif m_name in ("fusion_3family_logit_blend", "v2_top_transfer_logit_blend") and quar_blend is not None:
+        if m_name in ens_quar:
+            q_df = ens_quar[m_name]
+        elif m_name == "fusion_3family_logit_blend":
             q_df = quar_blend
         else:
+            # Standalone runs (and archived v1 baselines, which ship no quarantine table).
             q_df = quar_all.get(m_name)
         q_qual = (
             q_df["recording_id"].map(quality_by_id).to_numpy(dtype=float)
@@ -448,64 +444,87 @@ def main(argv: list[str] | None = None) -> int:
 
     composite_by_model = {k: oof_composite(oof_all[k]) for k in eval1_reports}
 
-    # Rule 3 (docs/model_selection.md): an ensemble may be champion only if it clearly beats
-    # its best single member AND every smaller ensemble it contains, i.e. the paired
+    reference = args.reference_model if args.reference_model in oof_all else None
+
+    def _paired(model: str, baseline: str) -> dict[str, Any]:
+        return {
+            "baseline": baseline,
+            **paired_cluster_bootstrap_delta(oof_all[model], oof_all[baseline], n_boot=args.n_boot),
+        }
+
+    def _clear(cmp: dict[str, Any]) -> bool:
+        return bool(cmp["delta_composite"]["p2_5"] > 0)
+
+    # Ensemble lift (docs/model_selection.md, Rule 3). "Clearly better" = the paired
     # patient-cluster bootstrap 95% CI of the OOF composite delta lies entirely above 0.
+    # Gate: each ensemble must clearly beat its best single member. Diagnostic only: the
+    # step-by-step lift over every smaller ensemble it contains.
     ensemble_lift: dict[str, Any] = {}
     for ens_name, ens_out in ensembles.items():
         members = set(ens_out.member_names)
         entry: dict[str, Any] = {"members": list(ens_out.member_names)}
-        failures: list[str] = []
-
-        def _compare(baseline: str, *, _ens: str = ens_name) -> dict[str, Any]:
-            return {
-                "baseline": baseline,
-                **paired_cluster_bootstrap_delta(
-                    oof_all[_ens], oof_all[baseline], n_boot=args.n_boot
-                ),
-            }
-
         member_keys = [m for m in ens_out.member_names if m in oof_all]
         if member_keys:
             best_member = max(member_keys, key=lambda m: composite_by_model[m])
-            entry["vs_best_member"] = _compare(best_member)
-            lo = entry["vs_best_member"]["delta_composite"]["p2_5"]
-            if not lo > 0:
-                failures.append(f"vs best member {best_member}: delta_composite CI lower {lo:+.4f} <= 0")
-        nested = sorted(
-            o for o, o_out in ensembles.items() if set(o_out.member_names) < members
+            entry["vs_best_member"] = _paired(ens_name, best_member)
+            entry["clearly_beats_best_member"] = _clear(entry["vs_best_member"])
+        else:
+            entry["clearly_beats_best_member"] = True
+        nested = sorted(o for o, o_out in ensembles.items() if set(o_out.member_names) < members)
+        entry["vs_nested_sub_ensembles"] = {sub: _paired(ens_name, sub) for sub in nested}
+        entry["nested_steps_all_clear"] = all(
+            _clear(c) for c in entry["vs_nested_sub_ensembles"].values()
         )
-        entry["vs_nested_sub_ensembles"] = {}
-        for sub in nested:
-            cmp = _compare(sub)
-            entry["vs_nested_sub_ensembles"][sub] = cmp
-            lo = cmp["delta_composite"]["p2_5"]
-            if not lo > 0:
-                failures.append(f"vs nested {sub}: delta_composite CI lower {lo:+.4f} <= 0")
-        entry["passes_marginal_lift_rule"] = not failures
-        entry["lift_rule_failures"] = failures
         ensemble_lift[ens_name] = entry
 
-    def _eligible(k: str) -> bool:
-        if not _selectable(k):
-            return False
-        if k in ensemble_lift and not args.allow_unproven_ensembles:
-            return bool(ensemble_lift[k]["passes_marginal_lift_rule"])
-        return True
+    # Rule 4: the "best" system must clearly beat the original (prior canonical champion).
+    # Models whose OOF composite point estimate is not above the original's cannot clear the
+    # bar and are not bootstrapped.
+    vs_original: dict[str, Any] = {}
+    if reference is not None:
+        for k in eval1_reports:
+            if k == reference or not _selectable(k):
+                continue
+            if composite_by_model[k] > composite_by_model[reference]:
+                vs_original[k] = _paired(k, reference)
 
-    # Champion = max pooled OOF composite (0.5*ROC + 0.5*PR) among eligible models.
-    excluded_from_selection: dict[str, list[str]] = {}
-    for k in eval1_reports:
+    def _exclusion_reasons(k: str) -> list[str]:
         reasons: list[str] = []
         if not _selectable(k):
             reasons += [f"shortcut_review_flag: {r}" for r in shortcut_reports[k]["flag_reasons"]]
-        if k in ensemble_lift and not args.allow_unproven_ensembles:
-            reasons += [f"ensemble_lift: {r}" for r in ensemble_lift[k]["lift_rule_failures"]]
-        if reasons:
-            excluded_from_selection[k] = reasons
+            return reasons
+        if args.allow_unproven_gains:
+            return reasons
+        lift = ensemble_lift.get(k)
+        if lift is not None and not lift["clearly_beats_best_member"]:
+            lo = lift["vs_best_member"]["delta_composite"]["p2_5"]
+            reasons.append(
+                f"ensemble_lift: vs best member {lift['vs_best_member']['baseline']}: "
+                f"delta_composite CI lower {lo:+.4f} <= 0"
+            )
+        if reference is not None and k != reference:
+            cmp = vs_original.get(k)
+            if cmp is None:
+                reasons.append(f"vs_original: OOF composite not above {reference}")
+            elif not _clear(cmp):
+                lo = cmp["delta_composite"]["p2_5"]
+                reasons.append(
+                    f"vs_original: delta_composite vs {reference} CI lower {lo:+.4f} <= 0"
+                )
+        return reasons
+
+    excluded_from_selection = {
+        k: r for k in eval1_reports if (r := _exclusion_reasons(k))
+    }
+
+    def _eligible(k: str) -> bool:
+        return k not in excluded_from_selection
+
+    # Champion ("best" system) = max pooled OOF composite among eligible models. If nothing
+    # clearly beats the original, the original stays champion.
     elig_champs = [k for k in eval1_reports if _eligible(k)] or list(eval1_reports.keys())
     champion = max(elig_champs, key=lambda k: composite_by_model[k])
-    print(f"[eval] Selected OOF champion model: {champion}", flush=True)
+    print(f"[eval] Selected OOF champion (best) model: {champion}", flush=True)
     if excluded_from_selection:
         print(f"[eval] Excluded from selection: {sorted(excluded_from_selection)}", flush=True)
 
@@ -522,6 +541,7 @@ def main(argv: list[str] | None = None) -> int:
                 "is_ensemble": k in ensembles,
                 "selectable": _selectable(k),
                 "eligible_for_champion": _eligible(k),
+                "vs_original": vs_original.get(k),
                 "oof_composite": round(composite_by_model[k], 5),
                 "oof_roc_auc": ev1["oof_global"]["roc_auc"],
                 "oof_pr_auc": ev1["oof_global"]["pr_auc"],
@@ -539,15 +559,15 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     champion_vs_reference: dict[str, Any] | None = None
-    if args.reference_model in oof_all and args.reference_model != champion:
+    if reference is not None and reference != champion:
         champion_vs_reference = {
             "champion": champion,
-            "reference": args.reference_model,
+            "reference": reference,
             "oof": paired_cluster_bootstrap_delta(
-                oof_all[champion], oof_all[args.reference_model], n_boot=args.n_boot
+                oof_all[champion], oof_all[reference], n_boot=args.n_boot
             ),
             "test_audit_only": paired_cluster_bootstrap_delta(
-                tst_all[champion], tst_all[args.reference_model], n_boot=args.n_boot
+                tst_all[champion], tst_all[reference], n_boot=args.n_boot
             ),
         }
 
@@ -556,7 +576,8 @@ def main(argv: list[str] | None = None) -> int:
         "selection_policy_version": SELECTION_POLICY_VERSION,
         "champion_model_by_oof": champion,
         "include_shortcut_flagged": bool(args.include_shortcut_flagged),
-        "allow_unproven_ensembles": bool(args.allow_unproven_ensembles),
+        "allow_unproven_gains": bool(args.allow_unproven_gains),
+        "reported_systems": {"original": reference, "best": champion},
         "excluded_from_selection": excluded_from_selection,
         "model_selection_leaderboard": leaderboard,
         "ensemble_marginal_lift": {
