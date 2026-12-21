@@ -276,15 +276,9 @@ def test_real_cached_checkpoint_loaders_and_yaml_configs() -> None:
             assert n_t >= 148
 
 
-def test_recording_source_shortcut_audit_separates_home_and_clinical() -> None:
-    """Ensure `/normal/` home abnormals and `/abnormal/` clinical abnormals are strictly separated."""
-    import importlib.util
-
-    eval_path = Path(__file__).resolve().parents[1] / "scripts" / "evaluate_all.py"
-    spec = importlib.util.spec_from_file_location("evaluate_all", eval_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+def test_recording_source_shortcut_audit_separates_home_and_other() -> None:
+    """`/normal/` home abnormals and `/abnormal/`-only abnormals land in separate strata."""
+    from heartsounds.eval.shortcut_audit import compute_shortcut_audit
 
     df = pd.DataFrame(
         [
@@ -292,19 +286,16 @@ def test_recording_source_shortcut_audit_separates_home_and_clinical() -> None:
             {"recording_id": "n2", "y_true": 0, "y_prob": 0.15},
             {"recording_id": "n3", "y_true": 0, "y_prob": 0.25},
             {"recording_id": "h1", "y_true": 1, "y_prob": 0.10},  # missed home abnormal
-            {"recording_id": "c1", "y_true": 1, "y_prob": 0.95},  # detected clinical abnormal
+            {"recording_id": "c1", "y_true": 1, "y_prob": 0.95},  # detected abnormal/ abnormal
         ]
     )
-    uris = {
-        "n1": "gs://data-raw-dualregion/normal/normals-20241116/a.m4a",
-        "n2": "gs://data-raw-dualregion/normal/normals-20241116/b.m4a",
-        "n3": "gs://data-raw-dualregion/normal/normals-20241116/c.m4a",
-        "h1": "gs://data-raw-dualregion/normal/normals-20241116/p1_ABNORMAL.MOV",
-        "c1": "gs://data-raw-dualregion/abnormal/20241120/PAC_1.m4a",
-    }
-    aud = mod.compute_recording_source_shortcut_audit(df, df, uris)
+    df["split"] = "fold_0"
+    df["patient_group"] = df["recording_id"]
+    home_by_id = {"n1": True, "n2": True, "n3": True, "h1": True, "c1": False}
+    aud = compute_shortcut_audit(df, df, home_by_id, n_boot=20)
     assert aud["n_oof_home_abn"] == 1
-    assert aud["n_oof_clinical_abn"] == 1
-    assert aud["oof_clinical_abn_roc_auc"] == 1.0
+    assert aud["n_oof_other_abn"] == 1
+    assert aud["oof_other_abn_roc_auc"] == 1.0
     assert abs(aud["oof_home_abn_roc_auc"] - (1.0 / 3.0)) < 1e-4
+    assert aud["shortcut_review_flag"] is True
     assert aud["shortcut_safe"] is False

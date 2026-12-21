@@ -13,13 +13,14 @@ All curated datasets, split manifests, extracted DSP features, and model predict
 - `test.parquet` — Held-out 15% patient-grouped test set at 4,000 Hz.
 - `quarantine.parquet` — Quarantined `NON_DIAGNOSTIC` and cross-folder conflict recordings.
 - `dsp_features.parquet` — Extracted multi-band DSP, confidence-gated periodicity, HRV/Poincaré, and local ectopy features.
-- `predictions/` (`v0`), `predictions_v1/` (`v1`), and `predictions_v2_transfer/` (`transfer_v2`) — Standardized per-recording out-of-fold (`oof_predictions.{csv,parquet}`) and held-out test (`test_predictions.{csv,parquet}`) predictions, `evaluation_report.json`, and diagnostic plots for **Evaluation 1 (100%-coverage binary)**, **Evaluation 2 (Green / Yellow: Re-record / Red triage)**, and the **Recording-Source Shortcut Audit**.
+- `predictions/` (`v0`), `predictions_v1/` (`v1`), and `predictions_v2_transfer/` (`transfer_v2`) — Standardized per-recording out-of-fold (`oof_predictions.{csv,parquet}`) and held-out test (`test_predictions.{csv,parquet}`) predictions, `evaluation_report.json`, and diagnostic plots for **Evaluation 1 (100%-coverage binary)**, **Evaluation 2 (Green / Yellow: Re-record / Red triage)**, and the **Home-Folder Shortcut Audit**.
 
 ## Results & Outputs Documentation
 
 - **[`results/README.md`](./results/README.md)** — Canonical experiment index across `v0`, `v1`, and `transfer_v2` (current best published system: `v1_best_2d_plus_1d_logit_blend`, `0.9773` OOF ROC-AUC / `0.8467` OOF PR-AUC; `0.9664` Test ROC-AUC / `0.8115` Test PR-AUC; `97.8%` definitive sensitivity / `97.3%` specificity at `12.4%` Yellow triage rate).
   - [`results/v1_20261123_2dfix.md`](./results/v1_20261123_2dfix.md) — `v1` 2D/1D fixes, ImageNet/AudioSet vs. Doppler SSL warm-start ablation, and recording-source shortcut audit.
   - [`results/v0_20261122_nowarmstart.md`](./results/v0_20261122_nowarmstart.md) — Initial `v0` baseline (DSP/GBDT vs. 1D/2D neural MIL).
+- **[`docs/model_selection.md`](./docs/model_selection.md)** — Canonical model-selection policy: pooled OOF composite ranking, home-folder shortcut audit (human-review warning), paired-bootstrap ensemble inclusion, and Test-as-audit-only rules, with rationale and rejected alternatives.
 - **[`docs/outputs_schema.md`](./docs/outputs_schema.md)** — Complete schema and storage reference for `outputs/runs/`, `outputs/evaluation/`, Cedar `/workspace/hs2_transfer/`, and GCS `predictions*/` (`metrics.json`, `*_predictions.parquet`, `*_quality_predictions.parquet`, `evaluation_report.json`, and why local `outputs/runs/stage_a_*` directories are empty).
 - **[`AGENTS.md`](./AGENTS.md) / [`CLAUDE.md`](./CLAUDE.md)** — Compute rules and step-by-step instructions for documenting new results.
 

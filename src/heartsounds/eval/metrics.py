@@ -16,6 +16,7 @@ from sklearn.metrics import (
     average_precision_score,
     brier_score_loss,
     confusion_matrix,
+    log_loss,
     precision_recall_curve,
     roc_auc_score,
     roc_curve,
@@ -192,14 +193,113 @@ def evaluate_binary_suite(
             "roc_auc": round(float(roc_auc_score(y_oof, p_oof)), 5),
             "pr_auc": round(float(average_precision_score(y_oof, p_oof)), 5),
             "brier": round(float(brier_score_loss(y_oof, p_oof)), 5),
+            "log_loss": round(float(log_loss(y_oof, p_oof, labels=[0, 1])), 5),
         },
         "test_global": {
             "n": int(len(test_df)),
             "roc_auc": round(float(roc_auc_score(y_tst, p_tst)), 5),
             "pr_auc": round(float(average_precision_score(y_tst, p_tst)), 5),
             "brier": round(float(brier_score_loss(y_tst, p_tst)), 5),
+            "log_loss": round(float(log_loss(y_tst, p_tst, labels=[0, 1])), 5),
         },
         "test_95pct_cluster_bootstrap_ci_at_max_youden_j": boot_cis,
         "oof_operating_points": operating_points_oof,
         "test_operating_points": operating_points_test,
     }
+
+
+def oof_composite(df: pd.DataFrame) -> float:
+    """Primary standalone ranking score: `0.5 * pooled OOF ROC-AUC + 0.5 * pooled OOF PR-AUC`."""
+    y = df["y_true"].to_numpy(dtype=np.int32)
+    p = df["y_prob"].to_numpy(dtype=np.float64)
+    return 0.5 * float(roc_auc_score(y, p)) + 0.5 * float(average_precision_score(y, p))
+
+
+def per_fold_oof_summary(oof_df: pd.DataFrame) -> dict[str, Any]:
+    """Per-fold ROC/PR plus a cross-fold calibration-drift diagnostic (stability only).
+
+    `pooled_minus_mean_fold_roc` is strongly negative when fold checkpoints rank well internally
+    but put scores on different scales, which breaks a single global deployment threshold. Never
+    rank models by `mean_fold_roc_auc`; it hides exactly that failure.
+    """
+    folds: dict[str, dict[str, float]] = {}
+    for fold, g in oof_df.groupby("split", sort=True):
+        y = g["y_true"].to_numpy(dtype=np.int32)
+        if len(np.unique(y)) < 2:
+            continue
+        p = g["y_prob"].to_numpy(dtype=np.float64)
+        folds[str(fold)] = {
+            "roc_auc": round(float(roc_auc_score(y, p)), 5),
+            "pr_auc": round(float(average_precision_score(y, p)), 5),
+        }
+    rocs = np.array([v["roc_auc"] for v in folds.values()], dtype=np.float64)
+    prs = np.array([v["pr_auc"] for v in folds.values()], dtype=np.float64)
+    pooled_roc = float(
+        roc_auc_score(oof_df["y_true"].to_numpy(dtype=np.int32), oof_df["y_prob"].to_numpy())
+    )
+    return {
+        "per_fold": folds,
+        "mean_fold_roc_auc": round(float(rocs.mean()), 5) if rocs.size else None,
+        "std_fold_roc_auc": round(float(rocs.std(ddof=1)), 5) if rocs.size > 1 else None,
+        "mean_fold_pr_auc": round(float(prs.mean()), 5) if prs.size else None,
+        "std_fold_pr_auc": round(float(prs.std(ddof=1)), 5) if prs.size > 1 else None,
+        "pooled_minus_mean_fold_roc": round(pooled_roc - float(rocs.mean()), 5)
+        if rocs.size
+        else None,
+    }
+
+
+def paired_cluster_bootstrap_delta(
+    df_a: pd.DataFrame,
+    df_b: pd.DataFrame,
+    *,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Paired patient-cluster bootstrap of `metric(a) - metric(b)` on the same recordings.
+
+    Both tables are aligned by `recording_id`; each resample draws patient groups with
+    replacement and scores both models on the identical rows, so shared variance cancels.
+    """
+    a = df_a[["recording_id", "patient_group", "y_true", "y_prob"]].sort_values("recording_id")
+    b = df_b[["recording_id", "y_true", "y_prob"]].sort_values("recording_id")
+    if not np.array_equal(a["recording_id"].to_numpy(), b["recording_id"].to_numpy()):
+        raise ValueError("paired_cluster_bootstrap_delta requires identical recording_id sets")
+    y = a["y_true"].to_numpy(dtype=np.int32)
+    if not np.array_equal(y, b["y_true"].to_numpy(dtype=np.int32)):
+        raise ValueError("paired_cluster_bootstrap_delta: y_true mismatch")
+    pa = a["y_prob"].to_numpy(dtype=np.float64)
+    pb = b["y_prob"].to_numpy(dtype=np.float64)
+    groups = a["patient_group"].astype(str).to_numpy()
+    uniq, inv = np.unique(groups, return_inverse=True)
+    members = [np.flatnonzero(inv == i) for i in range(len(uniq))]
+
+    def _deltas(idx: np.ndarray) -> tuple[float, float, float]:
+        yi = y[idx]
+        d_roc = float(roc_auc_score(yi, pa[idx]) - roc_auc_score(yi, pb[idx]))
+        d_pr = float(
+            average_precision_score(yi, pa[idx]) - average_precision_score(yi, pb[idx])
+        )
+        return d_roc, d_pr, 0.5 * d_roc + 0.5 * d_pr
+
+    point = _deltas(np.arange(len(y)))
+    rng = np.random.default_rng(seed)
+    samples: list[tuple[float, float, float]] = []
+    for _ in range(n_boot):
+        idx = np.concatenate([members[i] for i in rng.integers(0, len(uniq), size=len(uniq))])
+        if len(np.unique(y[idx])) < 2:
+            continue
+        samples.append(_deltas(idx))
+    arr = np.asarray(samples, dtype=np.float64).reshape(-1, 3)
+
+    out: dict[str, Any] = {"n_valid_resamples": int(arr.shape[0])}
+    for j, name in enumerate(("delta_roc_auc", "delta_pr_auc", "delta_composite")):
+        col = arr[:, j]
+        lo, hi = (np.percentile(col, [2.5, 97.5]) if col.size else (np.nan, np.nan))
+        out[name] = {
+            "point": round(point[j], 5),
+            "p2_5": round(float(lo), 5),
+            "p97_5": round(float(hi), 5),
+            "p_delta_gt_0": round(float(np.mean(col > 0)), 4) if col.size else None,
+        }
+    return out

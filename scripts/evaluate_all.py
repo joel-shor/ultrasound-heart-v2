@@ -11,7 +11,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import roc_auc_score
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -21,11 +20,20 @@ from heartsounds.eval.ensemble import (  # noqa: E402
     fit_nested_simplex_logit_blend,
     fit_nested_stacker,
 )
-from heartsounds.eval.metrics import evaluate_binary_suite  # noqa: E402
+from heartsounds.eval.metrics import (  # noqa: E402
+    evaluate_binary_suite,
+    oof_composite,
+    paired_cluster_bootstrap_delta,
+    per_fold_oof_summary,
+)
 from heartsounds.eval.plots import (  # noqa: E402
     plot_confusion_and_subtypes,
     plot_roc_and_pr_frontiers,
     plot_triage_coverage_tradeoff,
+)
+from heartsounds.eval.shortcut_audit import (  # noqa: E402
+    build_home_folder_lookup,
+    compute_shortcut_audit,
 )
 from heartsounds.eval.triage import evaluate_triage_suite  # noqa: E402
 from heartsounds.schema import PREDICTION_COLUMNS, validate_prediction_df  # noqa: E402
@@ -146,66 +154,8 @@ def _discover_model_runs(
     return oof_map, tst_map, quar_map, qual_map
 
 
-def compute_recording_source_shortcut_audit(
-    oof_df: pd.DataFrame,
-    test_df: pd.DataFrame,
-    uri_by_id: dict[str, str],
-) -> dict[str, Any]:
-    """Stratify ROC-AUC across Home-Recorded Abnormals (`normal/`) vs. Clinical (`abnormal/`)."""
-
-    def _split_rocs(df: pd.DataFrame) -> tuple[float, float, float, int, int]:
-        y = df["y_true"].to_numpy(dtype=np.int32)
-        p = df["y_prob"].to_numpy(dtype=np.float64)
-        uris = df["recording_id"].map(uri_by_id).fillna("").astype(str).to_numpy()
-        is_norm = y == 0
-        is_home_abn = (y == 1) & (
-            np.char.find(np.char.lower(uris.astype("U")), "/normal/") >= 0
-        )
-        is_clin_abn = (y == 1) & (~is_home_abn)
-
-        home_mask = is_norm | is_home_abn
-        clin_mask = is_norm | is_clin_abn
-        home_roc = (
-            float(roc_auc_score(y[home_mask], p[home_mask]))
-            if int(is_home_abn.sum()) > 0
-            else float("nan")
-        )
-        clin_roc = (
-            float(roc_auc_score(y[clin_mask], p[clin_mask]))
-            if int(is_clin_abn.sum()) > 0
-            else float("nan")
-        )
-        return (
-            round(home_roc, 5),
-            round(clin_roc, 5),
-            round(clin_roc - home_roc, 5),
-            int(is_home_abn.sum()),
-            int(is_clin_abn.sum()),
-        )
-
-    oh, oc, og, noh, noc = _split_rocs(oof_df)
-    th, tc, tg, nth, ntc = _split_rocs(test_df)
-    return {
-        "oof_home_abn_roc_auc": oh,
-        "oof_clinical_abn_roc_auc": oc,
-        "oof_clin_minus_home_gap": og,
-        "n_oof_home_abn": noh,
-        "n_oof_clinical_abn": noc,
-        "test_home_abn_roc_auc": th,
-        "test_clinical_abn_roc_auc": tc,
-        "test_clin_minus_home_gap": tg,
-        "n_test_home_abn": nth,
-        "n_test_clinical_abn": ntc,
-        "shortcut_safe": bool(np.isnan(og) or abs(og) <= 0.055),
-    }
-
-
-def _oof_composite(df: pd.DataFrame) -> float:
-    from sklearn.metrics import average_precision_score
-
-    y = df["y_true"].to_numpy()
-    p = df["y_prob"].to_numpy()
-    return 0.5 * float(roc_auc_score(y, p)) + 0.5 * float(average_precision_score(y, p))
+SELECTION_POLICY_VERSION = "2026-12-21"
+DEFAULT_REFERENCE_MODEL = "v1_best_2d_plus_1d_logit_blend"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -219,6 +169,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--upload-gcs", action="store_true")
     parser.add_argument("--gcs-dest", default=None)
     parser.add_argument("--gcp-project", default=DEFAULT_GCP_PROJECT)
+    parser.add_argument(
+        "--include-shortcut-flagged",
+        action="store_true",
+        help=(
+            "Allow models with shortcut_review_flag=True into ensemble pools and champion "
+            "selection. Use only after a human has reviewed the flag (docs/model_selection.md)."
+        ),
+    )
+    parser.add_argument(
+        "--reference-model",
+        default=DEFAULT_REFERENCE_MODEL,
+        help="Prior canonical champion for the paired champion-vs-reference comparison.",
+    )
     args = parser.parse_args(argv)
 
     default_dest = {
@@ -233,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     dsp_df = pd.read_parquet(args.data_dir / "dsp_features.parquet")
     quality_by_id = dsp_df.set_index("recording_id")["quality_r_peak_mean"].to_dict()
     uri_by_id = manifest_df.set_index("recording_id")["primary_raw_gcs_uri"].to_dict()
+    home_by_id = build_home_folder_lookup(manifest_df)
 
     oof_all, tst_all, quar_all, qual_all = _discover_model_runs(
         args.runs_dir, suite=args.suite, v1_baselines_dir=args.v1_baselines_dir
@@ -242,9 +206,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[eval] Discovered standalone {args.suite} models: {list(oof_all.keys())}", flush=True)
 
     shortcut_reports: dict[str, Any] = {
-        m: compute_recording_source_shortcut_audit(oof_all[m], tst_all[m], uri_by_id)
+        m: compute_shortcut_audit(oof_all[m], tst_all[m], home_by_id, n_boot=args.n_boot)
         for m in oof_all
     }
+
+    def _selectable(k: str) -> bool:
+        if args.include_shortcut_flagged:
+            return True
+        return not shortcut_reports.get(k, {}).get("shortcut_review_flag", False)
 
     ensembles = {}
     quar_blend = None
@@ -255,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         safe_keys = [
             k
             for k in oof_all
-            if k != "v1_best_2d_plus_1d_logit_blend" and shortcut_reports[k]["shortcut_safe"]
+            if k != "v1_best_2d_plus_1d_logit_blend" and _selectable(k)
         ]
         fam_2d = [
             k
@@ -270,10 +239,10 @@ def main(argv: list[str] | None = None) -> int:
         fam_p4 = [k for k in safe_keys if k.startswith("p4_")]
         fam_p5 = [k for k in safe_keys if k.startswith("p5_")]
 
-        best_2d = max(fam_2d, key=lambda k: _oof_composite(oof_all[k])) if fam_2d else None
-        best_1d = max(fam_1d, key=lambda k: _oof_composite(oof_all[k])) if fam_1d else None
-        best_p4 = max(fam_p4, key=lambda k: _oof_composite(oof_all[k])) if fam_p4 else None
-        best_p5 = max(fam_p5, key=lambda k: _oof_composite(oof_all[k])) if fam_p5 else None
+        best_2d = max(fam_2d, key=lambda k: oof_composite(oof_all[k])) if fam_2d else None
+        best_1d = max(fam_1d, key=lambda k: oof_composite(oof_all[k])) if fam_1d else None
+        best_p4 = max(fam_p4, key=lambda k: oof_composite(oof_all[k])) if fam_p4 else None
+        best_p5 = max(fam_p5, key=lambda k: oof_composite(oof_all[k])) if fam_p5 else None
         primary_keys = [k for k in (best_2d, best_1d, best_p4, best_p5) if k is not None]
 
         if best_2d and best_1d:
@@ -317,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         # Also fit top-6 OOF shortcut-safe transfer models blend
         top_safe = sorted(
             [k for k in safe_keys if not k.startswith("v1_")],
-            key=lambda k: _oof_composite(oof_all[k]),
+            key=lambda k: oof_composite(oof_all[k]),
             reverse=True,
         )[:6]
         if len(top_safe) >= 3:
@@ -331,11 +300,11 @@ def main(argv: list[str] | None = None) -> int:
             if q_top is not None:
                 quar_blend = q_top
     elif args.suite == "v1":
-        v1_2d_keys = [k for k in oof_all if k.startswith("v1_2d_")]
-        v1_1d_keys = [k for k in oof_all if k.startswith("v1_1d_")]
+        v1_2d_keys = [k for k in oof_all if k.startswith("v1_2d_") and _selectable(k)]
+        v1_1d_keys = [k for k in oof_all if k.startswith("v1_1d_") and _selectable(k)]
         primary_keys = list(oof_all.keys())
-        best_2d = max(v1_2d_keys, key=lambda k: _oof_composite(oof_all[k])) if v1_2d_keys else None
-        best_1d = max(v1_1d_keys, key=lambda k: _oof_composite(oof_all[k])) if v1_1d_keys else None
+        best_2d = max(v1_2d_keys, key=lambda k: oof_composite(oof_all[k])) if v1_2d_keys else None
+        best_1d = max(v1_1d_keys, key=lambda k: oof_composite(oof_all[k])) if v1_1d_keys else None
         if best_2d and best_1d:
             n_blend, quar_neural_blend = fit_nested_simplex_logit_blend(
                 {best_2d: oof_all[best_2d], best_1d: oof_all[best_1d]},
@@ -390,8 +359,8 @@ def main(argv: list[str] | None = None) -> int:
     for ens_name, ens_out in ensembles.items():
         oof_all[ens_name] = ens_out.oof_df
         tst_all[ens_name] = ens_out.test_df
-        shortcut_reports[ens_name] = compute_recording_source_shortcut_audit(
-            ens_out.oof_df, ens_out.test_df, uri_by_id
+        shortcut_reports[ens_name] = compute_shortcut_audit(
+            ens_out.oof_df, ens_out.test_df, home_by_id, n_boot=args.n_boot
         )
 
     # Build optional blended neural+DSP quality signal if P2/P3/Combo exported quality predictions
@@ -469,22 +438,103 @@ def main(argv: list[str] | None = None) -> int:
             )
             eval2_neural_qual_reports[m_name] = ev2_nq
 
-    # Choose champion strictly by OOF 0.5*ROC_AUC + 0.5*PR_AUC among shortcut-safe models
-    elig_champs = [
-        k for k in eval1_reports if shortcut_reports.get(k, {}).get("shortcut_safe", True)
-    ] or list(eval1_reports.keys())
-    champion = max(
-        elig_champs,
-        key=lambda k: (
-            0.5 * eval1_reports[k]["oof_global"]["roc_auc"]
-            + 0.5 * eval1_reports[k]["oof_global"]["pr_auc"]
-        ),
-    )
-    print(f"[eval] Selected OOF shortcut-safe champion model: {champion}", flush=True)
+    # Champion = max pooled OOF composite (0.5*ROC + 0.5*PR) among selectable models.
+    # Flagged models are excluded unless --include-shortcut-flagged (docs/model_selection.md).
+    composite_by_model = {k: oof_composite(oof_all[k]) for k in eval1_reports}
+    excluded_from_selection = {
+        k: shortcut_reports[k]["flag_reasons"]
+        for k in eval1_reports
+        if not _selectable(k)
+    }
+    elig_champs = [k for k in eval1_reports if _selectable(k)] or list(eval1_reports.keys())
+    champion = max(elig_champs, key=lambda k: composite_by_model[k])
+    print(f"[eval] Selected OOF champion model: {champion}", flush=True)
+    if excluded_from_selection:
+        print(f"[eval] Excluded (shortcut_review_flag): {sorted(excluded_from_selection)}", flush=True)
+
+    # Leaderboard sorted strictly by OOF composite; Test columns are audit-only.
+    leaderboard: list[dict[str, Any]] = []
+    for k in sorted(eval1_reports, key=lambda m: composite_by_model[m], reverse=True):
+        ev1 = eval1_reports[k]
+        aud = shortcut_reports.get(k, {})
+        test_ci = ev1["test_95pct_cluster_bootstrap_ci_at_max_youden_j"]
+        leaderboard.append(
+            {
+                "rank_by_oof_composite": len(leaderboard) + 1,
+                "model": k,
+                "is_ensemble": k in ensembles,
+                "selectable": _selectable(k),
+                "oof_composite": round(composite_by_model[k], 5),
+                "oof_roc_auc": ev1["oof_global"]["roc_auc"],
+                "oof_pr_auc": ev1["oof_global"]["pr_auc"],
+                "oof_brier": ev1["oof_global"]["brier"],
+                "oof_log_loss": ev1["oof_global"]["log_loss"],
+                "fold_stability": per_fold_oof_summary(oof_all[k]),
+                "pair_weighted_within_fold_gap": aud.get("pair_weighted_within_fold_gap"),
+                "dominant_home_fold_gap": aud.get("dominant_home_fold_gap"),
+                "shortcut_review_flag": aud.get("shortcut_review_flag"),
+                "test_roc_auc_audit_only": ev1["test_global"]["roc_auc"],
+                "test_roc_auc_95pct_ci": test_ci["roc_auc"],
+                "test_pr_auc_audit_only": ev1["test_global"]["pr_auc"],
+                "test_pr_auc_95pct_ci": test_ci["pr_auc"],
+            }
+        )
+
+    # Marginal OOF lift of every ensemble vs. its best member and its largest nested
+    # sub-ensemble, via paired patient-cluster bootstrap (OOF only; never Test).
+    ensemble_lift: dict[str, Any] = {}
+    for ens_name, ens_out in ensembles.items():
+        members = set(ens_out.member_names)
+        entry: dict[str, Any] = {"members": list(ens_out.member_names)}
+        member_keys = [m for m in ens_out.member_names if m in oof_all]
+        if member_keys:
+            best_member = max(member_keys, key=lambda m: composite_by_model[m])
+            entry["vs_best_member"] = {
+                "baseline": best_member,
+                **paired_cluster_bootstrap_delta(
+                    oof_all[ens_name], oof_all[best_member], n_boot=args.n_boot
+                ),
+            }
+        nested = [
+            o
+            for o, o_out in ensembles.items()
+            if o != ens_name and set(o_out.member_names) < members
+        ]
+        if nested:
+            sub = max(nested, key=lambda o: (len(ensembles[o].member_names), composite_by_model[o]))
+            entry["vs_nested_sub_ensemble"] = {
+                "baseline": sub,
+                **paired_cluster_bootstrap_delta(
+                    oof_all[ens_name], oof_all[sub], n_boot=args.n_boot
+                ),
+            }
+        ensemble_lift[ens_name] = entry
+
+    champion_vs_reference: dict[str, Any] | None = None
+    if args.reference_model in oof_all and args.reference_model != champion:
+        champion_vs_reference = {
+            "champion": champion,
+            "reference": args.reference_model,
+            "oof": paired_cluster_bootstrap_delta(
+                oof_all[champion], oof_all[args.reference_model], n_boot=args.n_boot
+            ),
+            "test_audit_only": paired_cluster_bootstrap_delta(
+                tst_all[champion], tst_all[args.reference_model], n_boot=args.n_boot
+            ),
+        }
 
     full_report = {
         "suite": args.suite,
+        "selection_policy_version": SELECTION_POLICY_VERSION,
         "champion_model_by_oof": champion,
+        "include_shortcut_flagged": bool(args.include_shortcut_flagged),
+        "excluded_from_selection": excluded_from_selection,
+        "model_selection_leaderboard": leaderboard,
+        "ensemble_marginal_lift": {
+            "n_ensemble_candidates_screened": len(ensembles),
+            "ensembles": ensemble_lift,
+        },
+        "champion_vs_reference": champion_vs_reference,
         "ensemble_weights": {k: v.weights for k, v in ensembles.items()},
         "recording_source_shortcut_audit": shortcut_reports,
         "evaluation_1_binary_100pct_coverage": eval1_reports,
