@@ -51,6 +51,8 @@ uv run python scripts/curate_dataset.py --upload-gcs --create-beaker-dataset
 uv run python scripts/train_gbdt.py --upload-gcs
 
 # 4a. Cedar GPU workflow (<= 10 concurrent GPUs; transfer_v2 P1-P6 suite)
+#     One-time workspace setup (~1 hr, mostly 9.4 GB Zenodo P1 download; idempotent):
+uv run python scripts/prepare_transfer_data.py
 uv run python scripts/launch_cedar.py --smoke --submit
 uv run python scripts/launch_cedar.py --wave all --max-gpus 10 --submit
 
