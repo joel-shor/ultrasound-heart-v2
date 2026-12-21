@@ -1,0 +1,42 @@
+name: p4_eat_base_doppler_cp
+folds: [0, 1, 2, 3, 4]
+
+data:
+  data_dir: /scratch/hs2_data/v2_curated
+  train_window_seconds: 20.0
+  crops_per_recording_epoch: 2
+  batch_size: 24
+  eval_batch_size: 12
+  num_workers: 4
+  augment: true
+
+model:
+  name: ssl_transformer_mil
+  channels: 160
+  dropout: 0.30
+  topk_pool: 6
+  pretrained: true
+  init_mode: stage_a_ssl
+  backbone: eat_base
+  n_mels: 96
+  freq_subbands: 3
+  pretrained_ckpt_path: /scratch/hs2_weights/eat_base_pretrain
+  stage_a_ckpt: /scratch/hs2_stage_a/stage_a_eat_base_doppler.pt
+  freeze_backbone_layers: 4
+
+optim:
+  lr: 0.0006
+  backbone_lr_scale: 0.15
+  weight_decay: 0.03
+  epochs: 24
+  warmup_epochs: 4
+  focal_gamma: 1.5
+  pos_weight_scale: 0.35
+  auc_loss_weight: 0.40
+  subtype_loss_weight: 0.15
+  mixup_alpha: 0.20
+  early_stopping_patience: 7
+  mixed_precision: true
+  ssl_epochs: 8
+  ssl_lr: 0.00025
+  ssl_mask_ratio: 0.60

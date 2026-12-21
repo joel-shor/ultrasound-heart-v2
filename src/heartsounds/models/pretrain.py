@@ -1,8 +1,12 @@
-"""AudioSet pretrained checkpoint loader and leak-free per-fold Doppler SSL pretraining."""
+"""Pretrained checkpoint loaders, Stage-A external SSL, and leak-free Stage-B per-fold Doppler SSL."""
 
 from __future__ import annotations
 
+import argparse
 import math
+import os
+import shutil
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -11,8 +15,9 @@ from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader
 
-from heartsounds.config import ExperimentConfig
-from heartsounds.data.torch_dataset import WaveformBatch
+from heartsounds.config import ExperimentConfig, load_experiment_config
+from heartsounds.data.external_datasets import ExternalSSLWaveformDataset
+from heartsounds.data.torch_dataset import WaveformBatch, masked_waveform_collate
 from heartsounds.models.pooling import make_length_mask
 
 
@@ -21,7 +26,14 @@ def resolve_init_mode(init_mode: str, pretrained: bool) -> str:
     mode = init_mode.strip().lower()
     if mode in ("", "auto"):
         return "imagenet" if pretrained else "scratch"
-    valid = {"scratch", "imagenet", "audioset", "doppler_ssl", "audioset_doppler_ssl"}
+    valid = {
+        "scratch",
+        "imagenet",
+        "audioset",
+        "doppler_ssl",
+        "audioset_doppler_ssl",
+        "stage_a_ssl",
+    }
     if mode not in valid:
         raise ValueError(f"Unsupported init_mode={init_mode!r}; expected one of {sorted(valid)}")
     return mode
@@ -67,11 +79,7 @@ def load_audioset_convnext_tiny(
     repo_id: str = "topel/ConvNeXt-Tiny-AT",
     filename: str = "model.safetensors",
 ) -> int:
-    """Load AudioSet-2M ConvNeXt-Tiny spectrogram weights into a `timm` `features_only` encoder.
-
-    Repeats the 1-channel AudioSet spectrogram stem kernel `(96, 1, 4, 4)` across `in_chans`
-    scaled by `1 / in_chans` to preserve initial activation variance.
-    """
+    """Load AudioSet-2M ConvNeXt-Tiny spectrogram weights into a `timm` `features_only` encoder."""
     ckpt_path = hf_hub_download(repo_id=repo_id, filename=filename)
     src_state = load_file(ckpt_path, device="cpu")
     dst_state = encoder.state_dict()
@@ -104,6 +112,37 @@ def load_audioset_convnext_tiny(
     return len(mapped_state)
 
 
+def load_stage_a_checkpoint(model: nn.Module, ckpt_path: str | Path) -> int:
+    """Load fold-invariant Stage-A external SSL backbone weights into `model`."""
+    p = Path(ckpt_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Stage-A SSL checkpoint not found: {p}")
+    raw = torch.load(p, map_location="cpu", weights_only=False)
+    state = raw.get("ssl_backbone_state", raw) if isinstance(raw, dict) else raw
+    dst = model.state_dict()
+    matched = {
+        k: v for k, v in state.items() if k in dst and tuple(v.shape) == tuple(dst[k].shape)
+    }
+    if not matched:
+        raise RuntimeError(f"Stage-A checkpoint {p} matched 0 tensors in {type(model).__name__}")
+    model.load_state_dict(matched, strict=False)
+    print(
+        f"[Stage-A] Loaded {len(matched)} external-SSL tensors from {p.name} into {type(model).__name__}",
+        flush=True,
+    )
+    return len(matched)
+
+
+def extract_ssl_backbone_state(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Snapshot pretrained encoder/backbone weights (excluding classification heads)."""
+    skip_prefixes = ("binary_head.", "subtype_head.", "quality_head.", "ectopy_head.")
+    return {
+        k: v.detach().cpu().clone()
+        for k, v in model.state_dict().items()
+        if not k.startswith(skip_prefixes)
+    }
+
+
 def _sample_2d_block_mask(
     batch_size: int,
     height: int,
@@ -127,43 +166,58 @@ def _sample_2d_block_mask(
 def _pretrain_2d_masked_spec(
     model: nn.Module,
     loader: DataLoader[WaveformBatch],
-    cfg: ExperimentConfig,
-    device: torch.device,
     *,
-    fold_name: str,
+    epochs: int,
+    ssl_lr: float,
+    weight_decay: float,
+    mask_ratio: float,
+    grad_clip: float,
+    mixed_precision: bool,
+    device: torch.device,
+    tag: str,
 ) -> list[float]:
-    """Per-fold Masked Spectrogram Autoencoder pretraining on unlabeled training waveforms."""
-    feat_channels = model.encoder.feature_info.channels()
+    """Masked Spectrogram Autoencoder pretraining supporting CNN, CardioPHON, and ViT backbones."""
+    use_custom_2d = hasattr(model, "encode_masked_2d")
+    if use_custom_2d:
+        in_ch = int(model.ssl_out_channels)
+        out_ch = int(model.ssl_target_channels)
+        enc_module = model.backbone if hasattr(model, "backbone") else model.encoder
+    else:
+        in_ch = int(model.encoder.feature_info.channels()[-1])
+        out_ch = 3
+        enc_module = model.encoder
+
     decoder = nn.Sequential(
-        nn.Conv2d(feat_channels[-1], 256, kernel_size=3, padding=1),
+        nn.Conv2d(in_ch, 256, kernel_size=3, padding=1),
         nn.GELU(),
         nn.Conv2d(256, 128, kernel_size=3, padding=1),
         nn.GELU(),
-        nn.Conv2d(128, 3, kernel_size=1),
+        nn.Conv2d(128, out_ch, kernel_size=1),
     ).to(device)
 
-    params = list(model.encoder.parameters()) + list(decoder.parameters())
-    optimizer = torch.optim.AdamW(params, lr=cfg.optim.ssl_lr, weight_decay=cfg.optim.weight_decay)
-    total_steps = max(1, cfg.optim.ssl_epochs * len(loader))
+    enc_params = [p for p in enc_module.parameters() if p.requires_grad]
+    params = enc_params + list(decoder.parameters())
+    optimizer = torch.optim.AdamW(params, lr=ssl_lr, weight_decay=weight_decay)
+    total_steps = max(1, epochs * len(loader))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=total_steps, eta_min=1e-5
     )
 
-    amp_enabled = cfg.optim.mixed_precision and device.type == "cuda"
+    amp_enabled = mixed_precision and device.type == "cuda"
     use_bf16 = amp_enabled and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     scaler = torch.amp.GradScaler(device.type, enabled=(amp_enabled and not use_bf16))
 
-    # Disable SpecAugment inside frontend during clean-target SSL reconstruction
-    orig_spec_aug = getattr(model.frontend, "spec_augment", False)
-    if hasattr(model.frontend, "spec_augment"):
-        model.frontend.spec_augment = False
+    frontend = getattr(model, "frontend", None)
+    orig_spec_aug = getattr(frontend, "spec_augment", False) if frontend is not None else False
+    if frontend is not None and hasattr(frontend, "spec_augment"):
+        frontend.spec_augment = False
 
     losses: list[float] = []
     try:
-        model.encoder.train()
+        enc_module.train()
         decoder.train()
-        for epoch in range(1, cfg.optim.ssl_epochs + 1):
+        for epoch in range(1, epochs + 1):
             running = 0.0
             n_batches = 0
             for batch in loader:
@@ -180,7 +234,7 @@ def _pretrain_2d_masked_spec(
                         target_spec.shape[2],
                         target_spec.shape[3],
                         spec_lens,
-                        mask_ratio=cfg.optim.ssl_mask_ratio,
+                        mask_ratio=mask_ratio,
                         device=device,
                     )
                     masked_spec = target_spec.masked_fill(mask, 0.0)
@@ -189,27 +243,31 @@ def _pretrain_2d_masked_spec(
                 with torch.amp.autocast(
                     device_type=device.type, dtype=amp_dtype, enabled=amp_enabled
                 ):
-                    feats = model.encoder(masked_spec)
+                    feat_map = (
+                        model.encode_masked_2d(masked_spec)
+                        if use_custom_2d
+                        else model.encoder(masked_spec)[-1]
+                    )
                     pred = F.interpolate(
-                        decoder(feats[-1]),
+                        decoder(feat_map),
                         size=(target_spec.shape[2], target_spec.shape[3]),
                         mode="bilinear",
                         align_corners=False,
                     )
-                    mask_3c = mask.expand_as(target_spec).float()
-                    denom = mask_3c.sum().clamp(min=1.0)
-                    diff = (pred.float() - target_spec.float()) * mask_3c
+                    mask_c = mask.expand_as(target_spec).float()
+                    denom = mask_c.sum().clamp(min=1.0)
+                    diff = (pred.float() - target_spec.float()) * mask_c
                     loss = (diff.pow(2).sum() + 0.5 * diff.abs().sum()) / denom
 
                 if scaler.is_enabled():
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
-                    nn.utils.clip_grad_norm_(params, cfg.optim.grad_clip)
+                    nn.utils.clip_grad_norm_(params, grad_clip)
                     scaler.step(optimizer)
                     scaler.update()
                 else:
                     loss.backward()
-                    nn.utils.clip_grad_norm_(params, cfg.optim.grad_clip)
+                    nn.utils.clip_grad_norm_(params, grad_clip)
                     optimizer.step()
                 scheduler.step()
                 running += float(loss.item())
@@ -218,25 +276,31 @@ def _pretrain_2d_masked_spec(
             ep_loss = running / max(1, n_batches)
             losses.append(round(ep_loss, 5))
             print(
-                f"[{fold_name}] SSL-2D epoch {epoch:02d}/{cfg.optim.ssl_epochs:02d} recon_loss={ep_loss:.4f}",
+                f"[{tag}] SSL-2D epoch {epoch:02d}/{epochs:02d} recon_loss={ep_loss:.4f}",
                 flush=True,
             )
     finally:
-        if hasattr(model.frontend, "spec_augment"):
-            model.frontend.spec_augment = orig_spec_aug
+        if frontend is not None and hasattr(frontend, "spec_augment"):
+            frontend.spec_augment = orig_spec_aug
     return losses
 
 
 def _pretrain_1d_masked_envelope(
     model: nn.Module,
     loader: DataLoader[WaveformBatch],
-    cfg: ExperimentConfig,
-    device: torch.device,
     *,
-    fold_name: str,
+    epochs: int,
+    ssl_lr: float,
+    weight_decay: float,
+    mask_ratio: float,
+    grad_clip: float,
+    mixed_precision: bool,
+    device: torch.device,
+    tag: str,
+    channels: int,
 ) -> list[float]:
-    """Per-fold Masked Multi-Band Envelope pretraining for 1D `WaveformMILNet`."""
-    ch = int(cfg.model.channels)
+    """Masked Multi-Band Envelope pretraining for 1D `WaveformMILNet`."""
+    ch = int(channels)
     n_env_ch = model.env_stem.num_env_channels
     decoder = nn.Sequential(
         nn.Conv1d(ch, ch, kernel_size=3, padding=1),
@@ -255,15 +319,15 @@ def _pretrain_1d_masked_envelope(
     ]
     params: list[nn.Parameter] = list(decoder.parameters())
     for mod in backbone_modules:
-        params.extend(mod.parameters())
+        params.extend([p for p in mod.parameters() if p.requires_grad])
 
-    optimizer = torch.optim.AdamW(params, lr=cfg.optim.ssl_lr, weight_decay=cfg.optim.weight_decay)
-    total_steps = max(1, cfg.optim.ssl_epochs * len(loader))
+    optimizer = torch.optim.AdamW(params, lr=ssl_lr, weight_decay=weight_decay)
+    total_steps = max(1, epochs * len(loader))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=total_steps, eta_min=1e-5
     )
 
-    amp_enabled = cfg.optim.mixed_precision and device.type == "cuda"
+    amp_enabled = mixed_precision and device.type == "cuda"
     use_bf16 = amp_enabled and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     scaler = torch.amp.GradScaler(device.type, enabled=(amp_enabled and not use_bf16))
@@ -271,7 +335,7 @@ def _pretrain_1d_masked_envelope(
     losses: list[float] = []
     model.train()
     decoder.train()
-    for epoch in range(1, cfg.optim.ssl_epochs + 1):
+    for epoch in range(1, epochs + 1):
         running = 0.0
         n_batches = 0
         for batch in loader:
@@ -281,10 +345,9 @@ def _pretrain_1d_masked_envelope(
             with torch.no_grad():
                 target_env, frame_lens = model.extract_target_envelope(wav, lens)
                 t_frames = target_env.shape[-1]
-                # Mask contiguous ~160 ms spans (40 frames @ 250 Hz)
                 patch_w = 40
                 gw = max(1, math.ceil(t_frames / patch_w))
-                grid = torch.rand((wav.shape[0], 1, gw), device=device) < cfg.optim.ssl_mask_ratio
+                grid = torch.rand((wav.shape[0], 1, gw), device=device) < mask_ratio
                 span_mask = F.interpolate(grid.float(), size=t_frames, mode="nearest") > 0.5
                 valid_f = make_length_mask(frame_lens, t_frames).to(device).unsqueeze(1)
                 frame_mask_bool = span_mask & valid_f
@@ -313,12 +376,12 @@ def _pretrain_1d_masked_envelope(
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                nn.utils.clip_grad_norm_(params, cfg.optim.grad_clip)
+                nn.utils.clip_grad_norm_(params, grad_clip)
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 loss.backward()
-                nn.utils.clip_grad_norm_(params, cfg.optim.grad_clip)
+                nn.utils.clip_grad_norm_(params, grad_clip)
                 optimizer.step()
             scheduler.step()
             running += float(loss.item())
@@ -327,10 +390,55 @@ def _pretrain_1d_masked_envelope(
         ep_loss = running / max(1, n_batches)
         losses.append(round(ep_loss, 5))
         print(
-            f"[{fold_name}] SSL-1D epoch {epoch:02d}/{cfg.optim.ssl_epochs:02d} recon_loss={ep_loss:.4f}",
+            f"[{tag}] SSL-1D epoch {epoch:02d}/{epochs:02d} recon_loss={ep_loss:.4f}",
             flush=True,
         )
     return losses
+
+
+def run_masked_ssl_on_loader(
+    model: nn.Module,
+    loader: DataLoader[WaveformBatch],
+    cfg: ExperimentConfig,
+    device: torch.device,
+    *,
+    epochs: int,
+    ssl_lr: float,
+    tag: str,
+) -> list[float]:
+    """Dispatch 2D or 1D masked reconstruction SSL on `loader`."""
+    if epochs <= 0:
+        return []
+    if hasattr(model, "extract_clean_spectrogram") and (
+        hasattr(model, "encoder") or hasattr(model, "encode_masked_2d")
+    ):
+        return _pretrain_2d_masked_spec(
+            model,
+            loader,
+            epochs=epochs,
+            ssl_lr=ssl_lr,
+            weight_decay=cfg.optim.weight_decay,
+            mask_ratio=cfg.optim.ssl_mask_ratio,
+            grad_clip=cfg.optim.grad_clip,
+            mixed_precision=cfg.optim.mixed_precision,
+            device=device,
+            tag=tag,
+        )
+    if hasattr(model, "extract_target_envelope") and hasattr(model, "encode_rhythm_sequence"):
+        return _pretrain_1d_masked_envelope(
+            model,
+            loader,
+            epochs=epochs,
+            ssl_lr=ssl_lr,
+            weight_decay=cfg.optim.weight_decay,
+            mask_ratio=cfg.optim.ssl_mask_ratio,
+            grad_clip=cfg.optim.grad_clip,
+            mixed_precision=cfg.optim.mixed_precision,
+            device=device,
+            tag=tag,
+            channels=cfg.model.channels,
+        )
+    raise TypeError(f"Model {type(model).__name__} does not support masked SSL pretraining")
 
 
 def run_fold_masked_ssl_pretrain(
@@ -341,11 +449,117 @@ def run_fold_masked_ssl_pretrain(
     *,
     fold_name: str,
 ) -> list[float]:
-    """Run leak-free per-fold unlabeled masked reconstruction pretraining on `trn_sub`."""
-    if cfg.optim.ssl_epochs <= 0:
-        return []
-    if hasattr(model, "extract_clean_spectrogram") and hasattr(model, "encoder"):
-        return _pretrain_2d_masked_spec(model, loader, cfg, device, fold_name=fold_name)
-    if hasattr(model, "extract_target_envelope") and hasattr(model, "encode_rhythm_sequence"):
-        return _pretrain_1d_masked_envelope(model, loader, cfg, device, fold_name=fold_name)
-    raise TypeError(f"Model {type(model).__name__} does not support masked SSL pretraining")
+    """Run leak-free Stage-B per-fold unlabeled masked reconstruction pretraining on `trn_sub`."""
+    if cfg.model.stage_a_ckpt:
+        load_stage_a_checkpoint(model, cfg.model.stage_a_ckpt)
+    elif cfg.data.external_ssl_parquet and cfg.optim.stage_a_ssl_epochs > 0:
+        ext_ds = ExternalSSLWaveformDataset(
+            cfg.data.external_ssl_parquet,
+            sample_rate=cfg.data.sample_rate,
+            window_seconds=cfg.data.train_window_seconds,
+            augment=True,
+            seed=cfg.seed,
+        )
+        ext_loader = DataLoader(
+            ext_ds,
+            batch_size=cfg.data.batch_size,
+            shuffle=True,
+            num_workers=cfg.data.num_workers,
+            collate_fn=masked_waveform_collate,
+            pin_memory=(device.type == "cuda"),
+            drop_last=(len(ext_ds) > cfg.data.batch_size),
+        )
+        run_masked_ssl_on_loader(
+            model,
+            ext_loader,
+            cfg,
+            device,
+            epochs=cfg.optim.stage_a_ssl_epochs,
+            ssl_lr=cfg.optim.ssl_lr,
+            tag=f"{fold_name}:StageA",
+        )
+
+    return run_masked_ssl_on_loader(
+        model,
+        loader,
+        cfg,
+        device,
+        epochs=cfg.optim.ssl_epochs,
+        ssl_lr=cfg.optim.ssl_lr,
+        tag=fold_name,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Standalone Stage-A External SSL Pretraining runner (fold-invariant, saves `stage_a_*.pt`)."""
+    from heartsounds.models.registry import build_model
+
+    parser = argparse.ArgumentParser(description="Run fold-invariant Stage-A external SSL pretraining.")
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--external-parquet", type=str, required=True)
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--max-records", type=int, default=16000)
+    parser.add_argument("--output-ckpt", type=Path, required=True)
+    parser.add_argument("overrides", nargs="*")
+    args = parser.parse_args(argv)
+
+    cfg = load_experiment_config(args.config, overrides=args.overrides)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(cfg.seed)
+
+    model = build_model(cfg.model).to(device)
+    ds = ExternalSSLWaveformDataset(
+        args.external_parquet,
+        sample_rate=cfg.data.sample_rate,
+        window_seconds=cfg.data.train_window_seconds,
+        augment=True,
+        max_records=args.max_records,
+        seed=cfg.seed,
+    )
+    loader = DataLoader(
+        ds,
+        batch_size=cfg.data.batch_size,
+        shuffle=True,
+        num_workers=cfg.data.num_workers,
+        collate_fn=masked_waveform_collate,
+        pin_memory=(device.type == "cuda"),
+        drop_last=(len(ds) > cfg.data.batch_size),
+    )
+    print(
+        f"[Stage-A] Pretraining {cfg.model.name} ({cfg.model.backbone}) on {len(ds)} external clips "
+        f"for {args.epochs} epochs on {device}...",
+        flush=True,
+    )
+    losses = run_masked_ssl_on_loader(
+        model,
+        loader,
+        cfg,
+        device,
+        epochs=args.epochs,
+        ssl_lr=cfg.optim.ssl_lr,
+        tag="StageA",
+    )
+    payload = {
+        "model_name": cfg.model.name,
+        "backbone": cfg.model.backbone,
+        "epochs": args.epochs,
+        "n_records": len(ds),
+        "losses": losses,
+        "ssl_backbone_state": extract_ssl_backbone_state(model),
+    }
+    args.output_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, args.output_ckpt)
+    print(f"[Stage-A] Saved checkpoint -> {args.output_ckpt}", flush=True)
+
+    cedar_out = os.environ.get("CEDAR_OUTPUTS_DIR")
+    if cedar_out:
+        c_dst = Path(cedar_out) / args.output_ckpt.name
+        if c_dst.resolve() != args.output_ckpt.resolve():
+            c_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(args.output_ckpt, c_dst)
+            print(f"[Stage-A] Copied checkpoint -> {c_dst}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

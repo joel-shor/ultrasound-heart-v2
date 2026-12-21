@@ -24,6 +24,11 @@ class DataConfig:
     eval_batch_size: int = 16
     num_workers: int = 4
     augment: bool = True
+    external_ssl_parquet: str | None = None
+    aux_cotrain_parquet: str | None = None
+    synth_arrhythmia_prob: float = 0.0
+    synth_templates_path: str | None = None
+    dsp_features_parquet: str | None = None
 
 
 @dataclass(frozen=True)
@@ -37,7 +42,7 @@ class ModelConfig:
     pretrained: bool = True
     backbone: str = "convnext_small.fb_in22k"
     init_mode: str = (
-        "auto"  # auto | scratch | imagenet | audioset | doppler_ssl | audioset_doppler_ssl
+        "auto"  # auto | scratch | imagenet | audioset | doppler_ssl | audioset_doppler_ssl | stage_a_ssl
     )
     audioset_repo: str = "topel/ConvNeXt-Tiny-AT"
     n_mels: int = 64
@@ -45,6 +50,12 @@ class ModelConfig:
     freq_subbands: int = 1
     temporal_gru: bool = False
     inst_freq_channel: bool = False
+    stage_a_ckpt: str | None = None
+    pretrained_ckpt_path: str | None = None
+    hf_repo_id: str | None = None
+    aux_quality_head: bool = False
+    aux_ectopy_head: bool = False
+    freeze_backbone_layers: int = 0
 
 
 @dataclass(frozen=True)
@@ -67,6 +78,9 @@ class OptimConfig:
     ssl_epochs: int = 0
     ssl_lr: float = 1.0e-3
     ssl_mask_ratio: float = 0.60
+    stage_a_ssl_epochs: int = 0
+    aux_quality_weight: float = 0.0
+    aux_ectopy_weight: float = 0.0
 
 
 @dataclass(frozen=True)

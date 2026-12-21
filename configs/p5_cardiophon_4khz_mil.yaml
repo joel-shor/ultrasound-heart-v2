@@ -1,0 +1,37 @@
+name: p5_cardiophon_4khz_mil
+folds: [0, 1, 2, 3, 4]
+
+data:
+  data_dir: /scratch/hs2_data/v2_curated
+  train_window_seconds: 20.0
+  crops_per_recording_epoch: 2
+  batch_size: 32
+  eval_batch_size: 16
+  num_workers: 4
+  augment: true
+
+model:
+  name: cardiophon_mil
+  channels: 160
+  dropout: 0.30
+  topk_pool: 6
+  pretrained: true
+  init_mode: doppler_ssl
+  pretrained_ckpt_path: /scratch/hs2_weights/cardiophon_4khz.pth
+
+optim:
+  lr: 0.0008
+  backbone_lr_scale: 0.35
+  weight_decay: 0.02
+  epochs: 28
+  warmup_epochs: 4
+  focal_gamma: 1.5
+  pos_weight_scale: 0.35
+  auc_loss_weight: 0.40
+  subtype_loss_weight: 0.15
+  mixup_alpha: 0.20
+  early_stopping_patience: 8
+  mixed_precision: true
+  ssl_epochs: 10
+  ssl_lr: 0.0005
+  ssl_mask_ratio: 0.55
