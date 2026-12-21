@@ -274,3 +274,37 @@ def test_real_cached_checkpoint_loaders_and_yaml_configs() -> None:
             )
             n_t = load_pure_ssl_vit_weights(m_vit.encoder, p)
             assert n_t >= 148
+
+
+def test_recording_source_shortcut_audit_separates_home_and_clinical() -> None:
+    """Ensure `/normal/` home abnormals and `/abnormal/` clinical abnormals are strictly separated."""
+    import importlib.util
+
+    eval_path = Path(__file__).resolve().parents[1] / "scripts" / "evaluate_all.py"
+    spec = importlib.util.spec_from_file_location("evaluate_all", eval_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    df = pd.DataFrame(
+        [
+            {"recording_id": "n1", "y_true": 0, "y_prob": 0.05},
+            {"recording_id": "n2", "y_true": 0, "y_prob": 0.15},
+            {"recording_id": "n3", "y_true": 0, "y_prob": 0.25},
+            {"recording_id": "h1", "y_true": 1, "y_prob": 0.10},  # missed home abnormal
+            {"recording_id": "c1", "y_true": 1, "y_prob": 0.95},  # detected clinical abnormal
+        ]
+    )
+    uris = {
+        "n1": "gs://data-raw-dualregion/normal/normals-20241116/a.m4a",
+        "n2": "gs://data-raw-dualregion/normal/normals-20241116/b.m4a",
+        "n3": "gs://data-raw-dualregion/normal/normals-20241116/c.m4a",
+        "h1": "gs://data-raw-dualregion/normal/normals-20241116/p1_ABNORMAL.MOV",
+        "c1": "gs://data-raw-dualregion/abnormal/20241120/PAC_1.m4a",
+    }
+    aud = mod.compute_recording_source_shortcut_audit(df, df, uris)
+    assert aud["n_oof_home_abn"] == 1
+    assert aud["n_oof_clinical_abn"] == 1
+    assert aud["oof_clinical_abn_roc_auc"] == 1.0
+    assert abs(aud["oof_home_abn_roc_auc"] - (1.0 / 3.0)) < 1e-4
+    assert aud["shortcut_safe"] is False

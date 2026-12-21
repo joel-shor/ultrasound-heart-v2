@@ -158,7 +158,9 @@ def compute_recording_source_shortcut_audit(
         p = df["y_prob"].to_numpy(dtype=np.float64)
         uris = df["recording_id"].map(uri_by_id).fillna("").astype(str).to_numpy()
         is_norm = y == 0
-        is_home_abn = (y == 1) & np.char.find(np.char.lower(uris.astype("U")), "normal/") >= 0
+        is_home_abn = (y == 1) & (
+            np.char.find(np.char.lower(uris.astype("U")), "/normal/") >= 0
+        )
         is_clin_abn = (y == 1) & (~is_home_abn)
 
         home_mask = is_norm | is_home_abn
