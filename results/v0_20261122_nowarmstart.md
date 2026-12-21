@@ -93,7 +93,7 @@ All curated datasets, features, and predictions are stored in **`gs://data-proce
 | GCS Object (`gs://data-processed-dualregion/v2_curated/...`) | Size | Purpose & Contents |
 | :--- | ---: | :--- |
 | `README.md` & `curation_report.json` | 5.1 KiB | Curation rules, split counts, label-repair summary, and SHA-256 checksums |
-| `manifest.csv` / `manifest.parquet` | 2.4 MiB / 712 KiB | All `7,024` unique waveforms: `recording_id`, `waveform_sha256`, `primary_raw_gcs_uri`, `patient_group`, `raw_label`, `curated_label`, `label_change_reason`, `curated_subtype`, `split`, `duration_s` |
+| `manifest.csv` / `manifest.parquet` | 2.4 MiB / 712 KiB | All `7,024` unique waveforms: `recording_id`, `waveform_md5`, `primary_raw_gcs_uri`, `patient_group`, `original_parquet_labels`, `curated_label`, `label_change_reason`, `curated_subtype`, `split`, `duration_s` |
 | `raw_row_mapping.csv` | 1.4 MiB | `8,284`-row lineage mapping every legacy pickle row to its deduplicated `recording_id` |
 | `train_val_folds.parquet` | 1.53 GiB | `6,009` 4,000 Hz `float32` waveforms (`5,664` Normal, `345` Abnormal [`5.74%`]) across `301` patient groups (`fold_0..fold_4`) |
 | `test.parquet` | 211 MiB | `996` 4,000 Hz `float32` waveforms (`944` Normal, `52` Abnormal [`5.22%`]) across `46` disjoint patient groups |
