@@ -30,7 +30,7 @@ Use the existing Cedar CLI sign-in (`cedar auth whoami`). If it has expired, ask
 
 1. **Rank standalone models by pooled OOF composite** (`0.5 * OOF ROC-AUC + 0.5 * OOF PR-AUC`); report Brier, log-loss, per-fold mean ± std, and `pooled_minus_mean_fold_roc` (cross-fold drift) as diagnostics only.
 2. **Shortcut audit = human-review warning:** flag when the pair-weighted within-fold or dominant-home-fold home-vs-other gap is `> 0.10` (home = any `all_duplicate_raw_gcs_uris` under `/normal/`). Flagged models are excluded from selection by default; `--include-shortcut-flagged` only after a human review. The audit is underpowered (~47% of home positives are one tachycardia subject), so always show the CI and concentration.
-3. **Ensemble inclusion** requires a nested-OOF marginal lift in OOF composite (vs. the nested sub-ensemble) whose paired patient-cluster bootstrap 95% CI excludes 0, plus the number of candidates screened. This is reviewer-enforced from `ensemble_marginal_lift`; `champion_model_by_oof` does not apply it automatically yet.
+3. **Ensemble inclusion:** an ensemble can be champion only if its OOF-composite gain over its best member and over every nested sub-ensemble has a paired patient-cluster bootstrap 95% CI entirely above 0 (enforced automatically; `--allow-unproven-ensembles` overrides after review). Report the number of candidates screened.
 4. **Test is audit-only:** never used to sort, select, threshold, or weight; always reported with cluster-bootstrap CIs and a paired Δ vs. the prior canonical champion.
 5. **Banned:** ranking by mean per-fold AUC, `1 / count(patient_group)` weighting, "domain-balanced" ROC, `primary_raw_gcs_uri` as provenance, calibrating/z-scoring a validation fold on its own statistics.
 

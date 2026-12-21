@@ -14,7 +14,7 @@ This document is the canonical answer to *"how do we pick models, and how do we 
 | :-: | :--- | :--- |
 | 1 | **Rank standalone models by pooled OOF composite** = `0.5 × OOF ROC-AUC + 0.5 × OOF PR-AUC`, computed over all 5 folds pooled into one score vector. Report Brier, log-loss, per-fold mean ± std, and `pooled_minus_mean_fold_roc` as diagnostics. | `model_selection_leaderboard` |
 | 2 | **The home-folder shortcut audit is a human-review warning.** A model is flagged when its **pair-weighted within-fold gap** or its **dominant-home-fold gap** exceeds `0.10`. Flagged models are excluded from ensemble pools and champion selection *by default*; `--include-shortcut-flagged` overrides after a human review. Always show the CI and home-group concentration next to the flag. | `recording_source_shortcut_audit`, `excluded_from_selection` |
-| 3 | **Add a model to an ensemble only for a real OOF marginal lift.** The paired patient-cluster bootstrap 95% CI of the nested-OOF **Δ composite** vs. the nested sub-ensemble (or vs. the best member, for 2-model blends) must exclude 0, **and** the write-up must state how many candidate ensembles were screened. A lower bound just above 0 is "modest", not decisive. *Currently reviewer-enforced:* the lift is computed and reported, but `champion_model_by_oof` does not yet apply it automatically. | `ensemble_marginal_lift` |
+| 3 | **Add a model to an ensemble only for a real OOF marginal lift.** The paired patient-cluster bootstrap 95% CI of the nested-OOF **Δ composite** vs. its best member and vs. every nested sub-ensemble must exclude 0, **and** the write-up must state how many candidate ensembles were screened. A lower bound just above 0 is "modest", not decisive. **Enforced automatically:** an ensemble can be champion only if it clearly beats its best member *and every* smaller ensemble it contains; `--allow-unproven-ensembles` overrides. | `ensemble_marginal_lift`, `excluded_from_selection` |
 | 4 | **Test is audit-only.** Never sort, select, tune thresholds, or pick ensemble weights on Test. Report Test with patient-cluster bootstrap 95% CIs and a paired Δ vs. the prior canonical champion. | `test_*_audit_only`, `champion_vs_reference` |
 | 5 | **Banned:** ranking by mean per-fold AUC; `1 / count(patient_group)` sample weighting; "domain-balanced" ROC; `primary_raw_gcs_uri` as provenance; calibrating or z-scoring a validation fold with its own statistics. | — |
 
@@ -78,7 +78,7 @@ M2D and Dasheng look bad on the pooled gap only because of cross-fold drift (Rul
 
 ### Rule 3: ensemble inclusion needs a paired OOF lift
 
-Ensemble OOF predictions come from `fit_nested_simplex_logit_blend` / `fit_nested_stacker` ([`ensemble.py`](../src/heartsounds/eval/ensemble.py)), where weights are fit on the other 4 folds, so ensemble OOF is honest. `ensemble_marginal_lift` compares each ensemble against (a) its best single member and (b) its largest nested sub-ensemble, using `paired_cluster_bootstrap_delta`: both models are scored on the *same* resampled patient groups, so shared variance cancels.
+Ensemble OOF predictions come from `fit_nested_simplex_logit_blend` / `fit_nested_stacker` ([`ensemble.py`](../src/heartsounds/eval/ensemble.py)), where weights are fit on the other 4 folds, so ensemble OOF is honest. `ensemble_marginal_lift` compares each ensemble against (a) its best single member and (b) every nested sub-ensemble (smaller ensemble built from a subset of its members), using `paired_cluster_bootstrap_delta`: both models are scored on the *same* resampled patient groups, so shared variance cancels.
 
 Worked example (transfer_v2, policy `2026-12-21` run, `n_ensemble_candidates_screened = 5`):
 
@@ -88,7 +88,9 @@ Worked example (transfer_v2, policy `2026-12-21` run, `n_ensemble_candidates_scr
 | `v2_3family_2d_1d_vit_blend` (+ EAT) | `v2_best_2d_plus_1d_logit_blend` | +0.0023 [+0.0006, +0.0049] | +0.0099 [−0.0014, +0.0264] | +0.0061 [−0.0001, +0.0154] | borderline fail |
 | `v2_multifamily_logit_blend` (+ EAT + MERT) | `v2_3family_2d_1d_vit_blend` | +0.0004 [−0.0012, +0.0021] | +0.0041 [−0.0034, +0.0146] | +0.0023 [−0.0016, +0.0078] | fail |
 
-So the OOF-composite leader (`v2_multifamily_logit_blend`) adds MERT without a demonstrable lift, and EAT's contribution is borderline (it clears on ROC-AUC alone, not on the composite). Report this explicitly in the write-up rather than presenting the leader as a clean win.
+So the OOF-composite leader (`v2_multifamily_logit_blend`) adds MERT without a demonstrable lift, and EAT's contribution is borderline (it clears on ROC-AUC alone, not on the composite). Under the enforced rule the champion is therefore the simplest ensemble that clearly earns its complexity, `v2_best_2d_plus_1d_logit_blend`, and the larger blends appear in `excluded_from_selection` with the failing comparison.
+
+**Borderline cases.** The bootstrap uses a fixed seed (`42`), so results are reproducible, but a lower bound within ~0.001 of zero (EAT: `−0.0001`) can flip with a different seed or resample count. When an exclusion is that close, say so in the write-up; if a reviewer decides the extra model is worth it, rerun with `--allow-unproven-ensembles` and record why.
 
 ### Rule 4: Test is audit-only
 
@@ -115,6 +117,6 @@ So Test numbers are reported with CIs and a paired Δ vs. the prior canonical ch
 
 1. `champion_model_by_oof` and `excluded_from_selection`: who won, and who was barred.
 2. `model_selection_leaderboard`: already sorted by OOF composite. Check `fold_stability.pooled_minus_mean_fold_roc` for drift and `shortcut_review_flag` for review items. Test columns are suffixed `_audit_only`.
-3. `ensemble_marginal_lift`: does each ensemble beat its best member and its nested sub-ensemble with a CI excluding 0? How many were screened?
+3. `ensemble_marginal_lift`: `passes_marginal_lift_rule` and `lift_rule_failures` per ensemble; how many were screened? Any near-zero lower bound deserves a sentence in the write-up.
 4. `champion_vs_reference`: paired Δ vs. the prior canonical system (OOF for the decision, Test for audit).
 5. `recording_source_shortcut_audit.<model>`: per-fold gaps, concentration, CI.

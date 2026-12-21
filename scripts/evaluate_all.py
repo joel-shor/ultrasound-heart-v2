@@ -182,6 +182,14 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_REFERENCE_MODEL,
         help="Prior canonical champion for the paired champion-vs-reference comparison.",
     )
+    parser.add_argument(
+        "--allow-unproven-ensembles",
+        action="store_true",
+        help=(
+            "Let ensembles that fail the marginal-lift rule (OOF composite delta CI vs. best "
+            "member and every nested sub-ensemble must exclude 0) become champion."
+        ),
+    )
     args = parser.parse_args(argv)
 
     default_dest = {
@@ -438,19 +446,68 @@ def main(argv: list[str] | None = None) -> int:
             )
             eval2_neural_qual_reports[m_name] = ev2_nq
 
-    # Champion = max pooled OOF composite (0.5*ROC + 0.5*PR) among selectable models.
-    # Flagged models are excluded unless --include-shortcut-flagged (docs/model_selection.md).
     composite_by_model = {k: oof_composite(oof_all[k]) for k in eval1_reports}
-    excluded_from_selection = {
-        k: shortcut_reports[k]["flag_reasons"]
-        for k in eval1_reports
-        if not _selectable(k)
-    }
-    elig_champs = [k for k in eval1_reports if _selectable(k)] or list(eval1_reports.keys())
+
+    # Rule 3 (docs/model_selection.md): an ensemble may be champion only if it clearly beats
+    # its best single member AND every smaller ensemble it contains, i.e. the paired
+    # patient-cluster bootstrap 95% CI of the OOF composite delta lies entirely above 0.
+    ensemble_lift: dict[str, Any] = {}
+    for ens_name, ens_out in ensembles.items():
+        members = set(ens_out.member_names)
+        entry: dict[str, Any] = {"members": list(ens_out.member_names)}
+        failures: list[str] = []
+
+        def _compare(baseline: str, *, _ens: str = ens_name) -> dict[str, Any]:
+            return {
+                "baseline": baseline,
+                **paired_cluster_bootstrap_delta(
+                    oof_all[_ens], oof_all[baseline], n_boot=args.n_boot
+                ),
+            }
+
+        member_keys = [m for m in ens_out.member_names if m in oof_all]
+        if member_keys:
+            best_member = max(member_keys, key=lambda m: composite_by_model[m])
+            entry["vs_best_member"] = _compare(best_member)
+            lo = entry["vs_best_member"]["delta_composite"]["p2_5"]
+            if not lo > 0:
+                failures.append(f"vs best member {best_member}: delta_composite CI lower {lo:+.4f} <= 0")
+        nested = sorted(
+            o for o, o_out in ensembles.items() if set(o_out.member_names) < members
+        )
+        entry["vs_nested_sub_ensembles"] = {}
+        for sub in nested:
+            cmp = _compare(sub)
+            entry["vs_nested_sub_ensembles"][sub] = cmp
+            lo = cmp["delta_composite"]["p2_5"]
+            if not lo > 0:
+                failures.append(f"vs nested {sub}: delta_composite CI lower {lo:+.4f} <= 0")
+        entry["passes_marginal_lift_rule"] = not failures
+        entry["lift_rule_failures"] = failures
+        ensemble_lift[ens_name] = entry
+
+    def _eligible(k: str) -> bool:
+        if not _selectable(k):
+            return False
+        if k in ensemble_lift and not args.allow_unproven_ensembles:
+            return bool(ensemble_lift[k]["passes_marginal_lift_rule"])
+        return True
+
+    # Champion = max pooled OOF composite (0.5*ROC + 0.5*PR) among eligible models.
+    excluded_from_selection: dict[str, list[str]] = {}
+    for k in eval1_reports:
+        reasons: list[str] = []
+        if not _selectable(k):
+            reasons += [f"shortcut_review_flag: {r}" for r in shortcut_reports[k]["flag_reasons"]]
+        if k in ensemble_lift and not args.allow_unproven_ensembles:
+            reasons += [f"ensemble_lift: {r}" for r in ensemble_lift[k]["lift_rule_failures"]]
+        if reasons:
+            excluded_from_selection[k] = reasons
+    elig_champs = [k for k in eval1_reports if _eligible(k)] or list(eval1_reports.keys())
     champion = max(elig_champs, key=lambda k: composite_by_model[k])
     print(f"[eval] Selected OOF champion model: {champion}", flush=True)
     if excluded_from_selection:
-        print(f"[eval] Excluded (shortcut_review_flag): {sorted(excluded_from_selection)}", flush=True)
+        print(f"[eval] Excluded from selection: {sorted(excluded_from_selection)}", flush=True)
 
     # Leaderboard sorted strictly by OOF composite; Test columns are audit-only.
     leaderboard: list[dict[str, Any]] = []
@@ -464,6 +521,7 @@ def main(argv: list[str] | None = None) -> int:
                 "model": k,
                 "is_ensemble": k in ensembles,
                 "selectable": _selectable(k),
+                "eligible_for_champion": _eligible(k),
                 "oof_composite": round(composite_by_model[k], 5),
                 "oof_roc_auc": ev1["oof_global"]["roc_auc"],
                 "oof_pr_auc": ev1["oof_global"]["pr_auc"],
@@ -479,36 +537,6 @@ def main(argv: list[str] | None = None) -> int:
                 "test_pr_auc_95pct_ci": test_ci["pr_auc"],
             }
         )
-
-    # Marginal OOF lift of every ensemble vs. its best member and its largest nested
-    # sub-ensemble, via paired patient-cluster bootstrap (OOF only; never Test).
-    ensemble_lift: dict[str, Any] = {}
-    for ens_name, ens_out in ensembles.items():
-        members = set(ens_out.member_names)
-        entry: dict[str, Any] = {"members": list(ens_out.member_names)}
-        member_keys = [m for m in ens_out.member_names if m in oof_all]
-        if member_keys:
-            best_member = max(member_keys, key=lambda m: composite_by_model[m])
-            entry["vs_best_member"] = {
-                "baseline": best_member,
-                **paired_cluster_bootstrap_delta(
-                    oof_all[ens_name], oof_all[best_member], n_boot=args.n_boot
-                ),
-            }
-        nested = [
-            o
-            for o, o_out in ensembles.items()
-            if o != ens_name and set(o_out.member_names) < members
-        ]
-        if nested:
-            sub = max(nested, key=lambda o: (len(ensembles[o].member_names), composite_by_model[o]))
-            entry["vs_nested_sub_ensemble"] = {
-                "baseline": sub,
-                **paired_cluster_bootstrap_delta(
-                    oof_all[ens_name], oof_all[sub], n_boot=args.n_boot
-                ),
-            }
-        ensemble_lift[ens_name] = entry
 
     champion_vs_reference: dict[str, Any] | None = None
     if args.reference_model in oof_all and args.reference_model != champion:
@@ -528,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
         "selection_policy_version": SELECTION_POLICY_VERSION,
         "champion_model_by_oof": champion,
         "include_shortcut_flagged": bool(args.include_shortcut_flagged),
+        "allow_unproven_ensembles": bool(args.allow_unproven_ensembles),
         "excluded_from_selection": excluded_from_selection,
         "model_selection_leaderboard": leaderboard,
         "ensemble_marginal_lift": {
