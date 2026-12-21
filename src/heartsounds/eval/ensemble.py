@@ -95,7 +95,8 @@ def fit_nested_simplex_logit_blend(
     splits = base_oof["split"].astype(str).to_numpy()
     fold_names = sorted(np.unique(splits).tolist())
 
-    grid = _simplex_grid(len(members), step=0.05)
+    step = 0.05 if len(members) <= 4 else 0.10
+    grid = _simplex_grid(len(members), step=step)
     blended_oof = np.zeros(len(base_oof), dtype=np.float64)
     fold_weights: list[np.ndarray] = []
 
