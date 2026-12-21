@@ -1,0 +1,42 @@
+name: p3_1d_waveform_pcg_doppler
+folds: [0, 1, 2, 3, 4]
+
+data:
+  data_dir: /scratch/hs2_data/v2_curated
+  aux_cotrain_parquet: /scratch/hs2_data/p2_quality_cotrain.parquet
+  train_window_seconds: 20.0
+  crops_per_recording_epoch: 2
+  batch_size: 32
+  eval_batch_size: 16
+  num_workers: 4
+  augment: true
+
+model:
+  name: waveform_mil
+  channels: 160
+  dropout: 0.25
+  topk_pool: 6
+  pretrained: false
+  init_mode: stage_a_ssl
+  inst_freq_channel: true
+  stage_a_ckpt: /scratch/hs2_stage_a/stage_a_1d_vge_pcg.pt
+  aux_quality_head: true
+  aux_ectopy_head: true
+
+optim:
+  lr: 0.0010
+  weight_decay: 0.015
+  epochs: 30
+  warmup_epochs: 3
+  focal_gamma: 1.5
+  pos_weight_scale: 0.35
+  auc_loss_weight: 0.40
+  subtype_loss_weight: 0.15
+  aux_quality_weight: 0.15
+  aux_ectopy_weight: 0.12
+  mixup_alpha: 0.20
+  early_stopping_patience: 8
+  mixed_precision: true
+  ssl_epochs: 10
+  ssl_lr: 0.0008
+  ssl_mask_ratio: 0.50

@@ -18,7 +18,8 @@ def run_hello_probe(
     results_dir: str | Path | None = None,
 ) -> dict[str, object]:
     """Inspect GPU runtime and optional mounted `/data` dataset, writing `hello.json`."""
-    out_root = Path(results_dir or os.environ.get("RESULTS_DIR", "/results"))
+    default_res = os.environ.get("CEDAR_OUTPUTS_DIR") or os.environ.get("RESULTS_DIR", "/results")
+    out_root = Path(results_dir or default_res)
     out_root.mkdir(parents=True, exist_ok=True)
 
     cuda_ok = bool(torch.cuda.is_available())
@@ -65,4 +66,10 @@ def run_hello_probe(
 
 
 if __name__ == "__main__":
-    run_hello_probe()
+    import argparse
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--data-dir", default="/data")
+    p.add_argument("--results-dir", default=None)
+    a = p.parse_args()
+    run_hello_probe(data_dir=a.data_dir, results_dir=a.results_dir)

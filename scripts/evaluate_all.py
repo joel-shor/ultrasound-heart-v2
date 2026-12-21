@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run multi-model fusion + Evaluation 1 (Binary) + Evaluation 2 (3-State Triage) & archive to GCS."""
+"""Run multi-model fusion + Evaluation 1 (Binary) + Shortcut Audit + Evaluation 2 (Triage)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from sklearn.metrics import roc_auc_score
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -27,23 +28,89 @@ from heartsounds.eval.plots import (  # noqa: E402
     plot_triage_coverage_tradeoff,
 )
 from heartsounds.eval.triage import evaluate_triage_suite  # noqa: E402
+from heartsounds.schema import PREDICTION_COLUMNS, validate_prediction_df  # noqa: E402
 from heartsounds.storage.gcs import (  # noqa: E402
     CURATED_GCS_ROOT,
     DEFAULT_GCP_PROJECT,
     upload_directory_to_gcs,
 )
 
+TRANSFER_V2_CANDIDATES: tuple[str, ...] = (
+    "p1_2d_convnext_vge_ssl",
+    "p1_1d_waveform_vge_ssl",
+    "p2_2d_convnext_fetal_qual",
+    "p2_1d_waveform_fetal_qual",
+    "p3_2d_convnext_pcg_doppler",
+    "p3_1d_waveform_pcg_doppler",
+    "p4_eat_base_doppler_cp",
+    "p4_dasheng_base_doppler_cp",
+    "p4_m2d_vit_doppler_cp",
+    "p5_cardiophon_4khz_mil",
+    "p5_papagei_envelope_mil",
+    "p5_mert_95m_rhythm_mil",
+    "p6_2d_convnext_synth_arr",
+    "p6_1d_waveform_synth_arr",
+    "p_combo_2d_best",
+    "p_combo_1d_best",
+)
+
+
+def _load_v1_baselines_from_master(
+    v1_dir: Path,
+) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
+    """Reconstruct standardized `v1` baseline prediction tables from archived master parquets."""
+    oof_p = v1_dir / "oof_predictions.parquet"
+    tst_p = v1_dir / "test_predictions.parquet"
+    if not (oof_p.is_file() and tst_p.is_file()):
+        return {}, {}
+
+    m_oof = pd.read_parquet(oof_p)
+    m_tst = pd.read_parquet(tst_p)
+    keep_names = (
+        "v1_2d_convnext_tiny_scratch",
+        "v1_2d_convnext_tiny_doppler_ssl",
+        "v1_1d_waveform_scratch",
+        "v1_1d_waveform_doppler_ssl",
+        "v1_best_2d_plus_1d_logit_blend",
+    )
+    oof_out: dict[str, pd.DataFrame] = {}
+    tst_out: dict[str, pd.DataFrame] = {}
+    base_cols = ["recording_id", "split", "patient_group", "y_true", "curated_subtype"]
+    for name in keep_names:
+        col = f"prob_{name}"
+        if col in m_oof.columns and col in m_tst.columns:
+            odf = m_oof[base_cols].copy()
+            odf["y_prob"] = np.clip(m_oof[col].to_numpy(dtype=np.float64), 1e-6, 1.0 - 1e-6)
+            tdf = m_tst[base_cols].copy()
+            tdf["y_prob"] = np.clip(m_tst[col].to_numpy(dtype=np.float64), 1e-6, 1.0 - 1e-6)
+            oof_out[name] = validate_prediction_df(odf.loc[:, list(PREDICTION_COLUMNS)])
+            tst_out[name] = validate_prediction_df(tdf.loc[:, list(PREDICTION_COLUMNS)])
+    return oof_out, tst_out
+
 
 def _discover_model_runs(
     runs_root: Path,
     *,
     suite: str = "v0",
-) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
+    v1_baselines_dir: Path | None = None,
+) -> tuple[
+    dict[str, pd.DataFrame],
+    dict[str, pd.DataFrame],
+    dict[str, pd.DataFrame],
+    dict[str, tuple[pd.DataFrame, pd.DataFrame]],
+]:
     oof_map: dict[str, pd.DataFrame] = {}
     tst_map: dict[str, pd.DataFrame] = {}
     quar_map: dict[str, pd.DataFrame] = {}
+    qual_map: dict[str, tuple[pd.DataFrame, pd.DataFrame]] = {}
 
-    if suite == "v1":
+    if suite == "transfer_v2":
+        if v1_baselines_dir is not None:
+            v1_o, v1_t = _load_v1_baselines_from_master(v1_baselines_dir)
+            oof_map.update(v1_o)
+            tst_map.update(v1_t)
+        candidates = [(k, runs_root / k) for k in TRANSFER_V2_CANDIDATES]
+    elif suite == "v1":
         candidates = [
             ("v1_2d_convnext_tiny_scratch", runs_root / "v1_2d_convnext_tiny_scratch"),
             ("v1_2d_convnext_tiny_imagenet", runs_root / "v1_2d_convnext_tiny_imagenet"),
@@ -62,6 +129,7 @@ def _discover_model_runs(
             ("spec_tempogram_mil", runs_root / "spec_tempogram_mil_5fold"),
             ("spec_tempogram_seresnext", runs_root / "spec_tempogram_seresnext_5fold"),
         ]
+
     for name, folder in candidates:
         oof_pq = folder / "oof_predictions.parquet"
         tst_pq = folder / "test_predictions.parquet"
@@ -71,11 +139,67 @@ def _discover_model_runs(
             q_pq = folder / "quarantine_predictions.parquet"
             if q_pq.is_file():
                 quar_map[name] = pd.read_parquet(q_pq)
-    return oof_map, tst_map, quar_map
+            oq = folder / "oof_quality_predictions.parquet"
+            tq = folder / "test_quality_predictions.parquet"
+            if oq.is_file() and tq.is_file():
+                qual_map[name] = (pd.read_parquet(oq), pd.read_parquet(tq))
+    return oof_map, tst_map, quar_map, qual_map
+
+
+def compute_recording_source_shortcut_audit(
+    oof_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    uri_by_id: dict[str, str],
+) -> dict[str, Any]:
+    """Stratify ROC-AUC across Home-Recorded Abnormals (`normal/`) vs. Clinical (`abnormal/`)."""
+
+    def _split_rocs(df: pd.DataFrame) -> tuple[float, float, float, int, int]:
+        y = df["y_true"].to_numpy(dtype=np.int32)
+        p = df["y_prob"].to_numpy(dtype=np.float64)
+        uris = df["recording_id"].map(uri_by_id).fillna("").astype(str).to_numpy()
+        is_norm = y == 0
+        is_home_abn = (y == 1) & np.char.find(np.char.lower(uris.astype("U")), "normal/") >= 0
+        is_clin_abn = (y == 1) & (~is_home_abn)
+
+        home_mask = is_norm | is_home_abn
+        clin_mask = is_norm | is_clin_abn
+        home_roc = (
+            float(roc_auc_score(y[home_mask], p[home_mask]))
+            if int(is_home_abn.sum()) > 0
+            else float("nan")
+        )
+        clin_roc = (
+            float(roc_auc_score(y[clin_mask], p[clin_mask]))
+            if int(is_clin_abn.sum()) > 0
+            else float("nan")
+        )
+        return (
+            round(home_roc, 5),
+            round(clin_roc, 5),
+            round(clin_roc - home_roc, 5),
+            int(is_home_abn.sum()),
+            int(is_clin_abn.sum()),
+        )
+
+    oh, oc, og, noh, noc = _split_rocs(oof_df)
+    th, tc, tg, nth, ntc = _split_rocs(test_df)
+    return {
+        "oof_home_abn_roc_auc": oh,
+        "oof_clinical_abn_roc_auc": oc,
+        "oof_clin_minus_home_gap": og,
+        "n_oof_home_abn": noh,
+        "n_oof_clinical_abn": noc,
+        "test_home_abn_roc_auc": th,
+        "test_clinical_abn_roc_auc": tc,
+        "test_clin_minus_home_gap": tg,
+        "n_test_home_abn": nth,
+        "n_test_clinical_abn": ntc,
+        "shortcut_safe": bool(np.isnan(og) or abs(og) <= 0.055),
+    }
 
 
 def _oof_composite(df: pd.DataFrame) -> float:
-    from sklearn.metrics import average_precision_score, roc_auc_score
+    from sklearn.metrics import average_precision_score
 
     y = df["y_true"].to_numpy()
     p = df["y_prob"].to_numpy()
@@ -84,9 +208,10 @@ def _oof_composite(df: pd.DataFrame) -> float:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate standalone models and fused ensembles.")
-    parser.add_argument("--suite", choices=("v0", "v1"), default="v0")
+    parser.add_argument("--suite", choices=("v0", "v1", "transfer_v2"), default="v0")
     parser.add_argument("--data-dir", type=Path, default=REPO_ROOT / "data" / "v2_curated")
     parser.add_argument("--runs-dir", type=Path, default=REPO_ROOT / "outputs" / "runs")
+    parser.add_argument("--v1-baselines-dir", type=Path, default=Path("/workspace/hs2_transfer/v1_baselines"))
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "evaluation")
     parser.add_argument("--n-boot", type=int, default=1000)
     parser.add_argument("--upload-gcs", action="store_true")
@@ -94,28 +219,116 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gcp-project", default=DEFAULT_GCP_PROJECT)
     args = parser.parse_args(argv)
 
-    gcs_dest = args.gcs_dest or (
-        f"{CURATED_GCS_ROOT}/predictions_v1"
-        if args.suite == "v1"
-        else f"{CURATED_GCS_ROOT}/predictions"
-    )
+    default_dest = {
+        "v0": f"{CURATED_GCS_ROOT}/predictions",
+        "v1": f"{CURATED_GCS_ROOT}/predictions_v1",
+        "transfer_v2": f"{CURATED_GCS_ROOT}/predictions_v2_transfer",
+    }[args.suite]
+    gcs_dest = args.gcs_dest or default_dest
     args.out_dir.mkdir(parents=True, exist_ok=True)
+
     manifest_df = pd.read_parquet(args.data_dir / "manifest.parquet")
     dsp_df = pd.read_parquet(args.data_dir / "dsp_features.parquet")
     quality_by_id = dsp_df.set_index("recording_id")["quality_r_peak_mean"].to_dict()
     uri_by_id = manifest_df.set_index("recording_id")["primary_raw_gcs_uri"].to_dict()
 
-    oof_all, tst_all, quar_all = _discover_model_runs(args.runs_dir, suite=args.suite)
+    oof_all, tst_all, quar_all, qual_all = _discover_model_runs(
+        args.runs_dir, suite=args.suite, v1_baselines_dir=args.v1_baselines_dir
+    )
     if not oof_all:
         raise RuntimeError(f"No completed {args.suite} model runs discovered under {args.runs_dir}")
     print(f"[eval] Discovered standalone {args.suite} models: {list(oof_all.keys())}", flush=True)
+
+    shortcut_reports: dict[str, Any] = {
+        m: compute_recording_source_shortcut_audit(oof_all[m], tst_all[m], uri_by_id)
+        for m in oof_all
+    }
 
     ensembles = {}
     quar_blend = None
     quar_neural_blend = None
     primary_keys: list[str] = []
 
-    if args.suite == "v1":
+    if args.suite == "transfer_v2":
+        safe_keys = [
+            k
+            for k in oof_all
+            if k != "v1_best_2d_plus_1d_logit_blend" and shortcut_reports[k]["shortcut_safe"]
+        ]
+        fam_2d = [
+            k
+            for k in safe_keys
+            if ("_2d_" in k or k.startswith("v1_2d_"))
+        ]
+        fam_1d = [
+            k
+            for k in safe_keys
+            if ("_1d_" in k or k.startswith("v1_1d_"))
+        ]
+        fam_p4 = [k for k in safe_keys if k.startswith("p4_")]
+        fam_p5 = [k for k in safe_keys if k.startswith("p5_")]
+
+        best_2d = max(fam_2d, key=lambda k: _oof_composite(oof_all[k])) if fam_2d else None
+        best_1d = max(fam_1d, key=lambda k: _oof_composite(oof_all[k])) if fam_1d else None
+        best_p4 = max(fam_p4, key=lambda k: _oof_composite(oof_all[k])) if fam_p4 else None
+        best_p5 = max(fam_p5, key=lambda k: _oof_composite(oof_all[k])) if fam_p5 else None
+        primary_keys = [k for k in (best_2d, best_1d, best_p4, best_p5) if k is not None]
+
+        if best_2d and best_1d:
+            b2, q2 = fit_nested_simplex_logit_blend(
+                {best_2d: oof_all[best_2d], best_1d: oof_all[best_1d]},
+                {best_2d: tst_all[best_2d], best_1d: tst_all[best_1d]},
+                ensemble_name="v2_best_2d_plus_1d_logit_blend",
+                quarantine_tables=quar_all,
+            )
+            ensembles[b2.name] = b2
+            quar_neural_blend = q2
+
+        if best_2d and best_1d and best_p4:
+            b3, q3 = fit_nested_simplex_logit_blend(
+                {k: oof_all[k] for k in (best_2d, best_1d, best_p4)},
+                {k: tst_all[k] for k in (best_2d, best_1d, best_p4)},
+                ensemble_name="v2_3family_2d_1d_vit_blend",
+                quarantine_tables=quar_all,
+            )
+            ensembles[b3.name] = b3
+            if q3 is not None:
+                quar_neural_blend = q3
+
+        if len(primary_keys) >= 3:
+            b_multi, q_multi = fit_nested_simplex_logit_blend(
+                {k: oof_all[k] for k in primary_keys},
+                {k: tst_all[k] for k in primary_keys},
+                ensemble_name="v2_multifamily_logit_blend",
+                quarantine_tables=quar_all,
+            )
+            s_multi = fit_nested_stacker(
+                {k: oof_all[k] for k in primary_keys},
+                {k: tst_all[k] for k in primary_keys},
+                ensemble_name="v2_multifamily_stacker",
+            )
+            ensembles[b_multi.name] = b_multi
+            ensembles[s_multi.name] = s_multi
+            if q_multi is not None:
+                quar_neural_blend = q_multi
+
+        # Also fit top-6 OOF shortcut-safe transfer models blend
+        top_safe = sorted(
+            [k for k in safe_keys if not k.startswith("v1_")],
+            key=lambda k: _oof_composite(oof_all[k]),
+            reverse=True,
+        )[:6]
+        if len(top_safe) >= 3:
+            b_top, q_top = fit_nested_simplex_logit_blend(
+                {k: oof_all[k] for k in top_safe},
+                {k: tst_all[k] for k in top_safe},
+                ensemble_name="v2_top_transfer_logit_blend",
+                quarantine_tables=quar_all,
+            )
+            ensembles[b_top.name] = b_top
+            if q_top is not None:
+                quar_blend = q_top
+    elif args.suite == "v1":
         v1_2d_keys = [k for k in oof_all if k.startswith("v1_2d_")]
         v1_1d_keys = [k for k in oof_all if k.startswith("v1_1d_")]
         primary_keys = list(oof_all.keys())
@@ -175,9 +388,26 @@ def main(argv: list[str] | None = None) -> int:
     for ens_name, ens_out in ensembles.items():
         oof_all[ens_name] = ens_out.oof_df
         tst_all[ens_name] = ens_out.test_df
+        shortcut_reports[ens_name] = compute_recording_source_shortcut_audit(
+            ens_out.oof_df, ens_out.test_df, uri_by_id
+        )
+
+    # Build optional blended neural+DSP quality signal if P2/P3/Combo exported quality predictions
+    neural_q_oof_by_id: dict[str, float] = {}
+    neural_q_tst_by_id: dict[str, float] = {}
+    if qual_all:
+        oq_mats = [
+            q_o.set_index("recording_id")["pred_quality"] for q_o, _ in qual_all.values()
+        ]
+        tq_mats = [
+            q_t.set_index("recording_id")["pred_quality"] for _, q_t in qual_all.values()
+        ]
+        neural_q_oof_by_id = pd.concat(oq_mats, axis=1).mean(axis=1).to_dict()
+        neural_q_tst_by_id = pd.concat(tq_mats, axis=1).mean(axis=1).to_dict()
 
     eval1_reports: dict[str, Any] = {}
     eval2_reports: dict[str, Any] = {}
+    eval2_neural_qual_reports: dict[str, Any] = {}
     triage_oof_cols: dict[str, np.ndarray] = {}
     triage_tst_cols: dict[str, np.ndarray] = {}
 
@@ -194,12 +424,14 @@ def main(argv: list[str] | None = None) -> int:
         q_oof = odf["recording_id"].map(quality_by_id).to_numpy(dtype=float)
         q_tst = tdf["recording_id"].map(quality_by_id).to_numpy(dtype=float)
 
-        if (
-            m_name in ("neural_2family_logit_blend", "v1_best_2d_plus_1d_logit_blend")
-            and quar_neural_blend is not None
-        ):
+        if m_name in (
+            "neural_2family_logit_blend",
+            "v1_best_2d_plus_1d_logit_blend",
+            "v2_best_2d_plus_1d_logit_blend",
+            "v2_multifamily_logit_blend",
+        ) and quar_neural_blend is not None:
             q_df = quar_neural_blend
-        elif m_name == "fusion_3family_logit_blend" and quar_blend is not None:
+        elif m_name in ("fusion_3family_logit_blend", "v2_top_transfer_logit_blend") and quar_blend is not None:
             q_df = quar_blend
         else:
             q_df = quar_all.get(m_name)
@@ -221,27 +453,46 @@ def main(argv: list[str] | None = None) -> int:
         triage_oof_cols[m_name] = st_oof
         triage_tst_cols[m_name] = st_tst
 
-    # Choose champion model strictly by OOF 0.5*ROC_AUC + 0.5*PR_AUC
+        if neural_q_oof_by_id and neural_q_tst_by_id:
+            nq_oof = 0.5 * q_oof + 0.5 * odf["recording_id"].map(neural_q_oof_by_id).fillna(0.5).to_numpy(dtype=float)
+            nq_tst = 0.5 * q_tst + 0.5 * tdf["recording_id"].map(neural_q_tst_by_id).fillna(0.5).to_numpy(dtype=float)
+            ev2_nq, _, _ = evaluate_triage_suite(
+                odf,
+                tdf,
+                center_threshold=center_th,
+                oof_quality=nq_oof,
+                test_quality=nq_tst,
+                quarantine_df=q_df,
+                quarantine_quality=q_qual,
+            )
+            eval2_neural_qual_reports[m_name] = ev2_nq
+
+    # Choose champion strictly by OOF 0.5*ROC_AUC + 0.5*PR_AUC among shortcut-safe models
+    elig_champs = [
+        k for k in eval1_reports if shortcut_reports.get(k, {}).get("shortcut_safe", True)
+    ] or list(eval1_reports.keys())
     champion = max(
-        eval1_reports.keys(),
+        elig_champs,
         key=lambda k: (
             0.5 * eval1_reports[k]["oof_global"]["roc_auc"]
             + 0.5 * eval1_reports[k]["oof_global"]["pr_auc"]
         ),
     )
-    print(f"[eval] Selected OOF champion model: {champion}", flush=True)
+    print(f"[eval] Selected OOF shortcut-safe champion model: {champion}", flush=True)
 
     full_report = {
+        "suite": args.suite,
         "champion_model_by_oof": champion,
         "ensemble_weights": {k: v.weights for k, v in ensembles.items()},
+        "recording_source_shortcut_audit": shortcut_reports,
         "evaluation_1_binary_100pct_coverage": eval1_reports,
         "evaluation_2_clinical_3state_triage": eval2_reports,
+        "evaluation_2_with_learned_neural_quality": eval2_neural_qual_reports,
     }
     (args.out_dir / "evaluation_report.json").write_text(
         json.dumps(full_report, indent=2) + "\n", encoding="utf-8"
     )
 
-    # Export inspectable master prediction spreadsheets linking back to gs://data-raw-dualregion/
     for split_tag, table_dict, triage_dict in (
         ("oof", oof_all, triage_oof_cols),
         ("test", tst_all, triage_tst_cols),
@@ -269,19 +520,22 @@ def main(argv: list[str] | None = None) -> int:
         master.to_csv(args.out_dir / f"{split_tag}_predictions.csv", index=False)
         master.to_parquet(args.out_dir / f"{split_tag}_predictions.parquet", index=False)
 
-    # Generate diagnostic plots
-    plot_keys = [
-        k
-        for k in (
-            *primary_keys,
-            "v1_best_2d_plus_1d_logit_blend",
-            "neural_2family_logit_blend",
-            "neural_2family_stacker",
-        )
-        if k in tst_all
+    plot_candidates = [
+        *primary_keys,
+        "v1_best_2d_plus_1d_logit_blend",
+        "v2_best_2d_plus_1d_logit_blend",
+        "v2_multifamily_logit_blend",
+        "v2_top_transfer_logit_blend",
+        "neural_2family_logit_blend",
+        champion,
     ]
+    seen_pk: list[str] = []
+    for k in plot_candidates:
+        if k in tst_all and k not in seen_pk:
+            seen_pk.append(k)
+
     plot_roc_and_pr_frontiers(
-        {k: tst_all[k] for k in plot_keys}, args.out_dir / "eval1_roc_pr_frontiers.png"
+        {k: tst_all[k] for k in seen_pk}, args.out_dir / "eval1_roc_pr_frontiers.png"
     )
     plot_triage_coverage_tradeoff(
         eval2_reports[champion], champion, args.out_dir / "eval2_triage_coverage_tradeoff.png"

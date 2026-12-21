@@ -1,0 +1,36 @@
+name: p5_mert_95m_rhythm_mil
+folds: [0, 1, 2, 3, 4]
+
+data:
+  data_dir: /scratch/hs2_data/v2_curated
+  train_window_seconds: 20.0
+  crops_per_recording_epoch: 2
+  batch_size: 16
+  eval_batch_size: 8
+  num_workers: 4
+  augment: true
+
+model:
+  name: mert_rhythm_mil
+  channels: 160
+  dropout: 0.30
+  topk_pool: 6
+  pretrained: true
+  init_mode: scratch
+  pretrained_ckpt_path: /scratch/hs2_weights/mert_v1_95m
+  freeze_backbone_layers: 8
+
+optim:
+  lr: 0.0007
+  backbone_lr_scale: 0.12
+  weight_decay: 0.025
+  epochs: 22
+  warmup_epochs: 3
+  focal_gamma: 1.5
+  pos_weight_scale: 0.35
+  auc_loss_weight: 0.40
+  subtype_loss_weight: 0.15
+  mixup_alpha: 0.15
+  early_stopping_patience: 7
+  mixed_precision: true
+  ssl_epochs: 0

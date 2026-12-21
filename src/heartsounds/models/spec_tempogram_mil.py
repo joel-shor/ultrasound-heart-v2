@@ -408,6 +408,12 @@ class SpecTempogramMILNet(nn.Module):
         self.head_drop = nn.Dropout(cfg.dropout)
         self.binary_head = nn.Linear(pooled_dim, 1)
         self.subtype_head = nn.Linear(pooled_dim, len(SUBTYPE_TO_INDEX))
+        self.quality_head: nn.Linear | None = (
+            nn.Linear(pooled_dim, 1) if cfg.aux_quality_head else None
+        )
+        self.ectopy_head: nn.Linear | None = (
+            nn.Linear(pooled_dim, 1) if cfg.aux_ectopy_head else None
+        )
 
     @staticmethod
     def _freq_pool(fmap: torch.Tensor, n_bands: int = 1) -> torch.Tensor:
@@ -487,8 +493,13 @@ class SpecTempogramMILNet(nn.Module):
 
         pooled, attn_weights = self.pool(seq, out_lengths)
         h = self.head_drop(self.head_norm(pooled))
-        return {
+        out: dict[str, torch.Tensor] = {
             "logits": self.binary_head(h).squeeze(-1),
             "subtype_logits": self.subtype_head(h),
             "attn_weights": attn_weights,
         }
+        if self.quality_head is not None:
+            out["quality_logits"] = self.quality_head(h).squeeze(-1)
+        if self.ectopy_head is not None:
+            out["ectopy_logits"] = self.ectopy_head(h).squeeze(-1)
+        return out
